@@ -6,7 +6,8 @@
  *                (`/api/usage/token` + `/api/status`, fallback to OpenAI `/v1/dashboard/billing/*`)
  *  - `sub2api` : Sub2API (`/v1/usage` — subscription / quota / balance / unrestricted)
  *  - `cpa`     : CPA / CLIProxyAPI / CLIProxyAPIHome / EasyCLIProxyAPI
- *                (`/quota/credentials` + `/v0/management/usage`, fallback to relay billing)
+ *                (official `/v0/management/quota/*` first, then the panel route
+ *                `/quota/credentials` and the legacy `/v0/management/usage`)
  *  - `auto`    : Zero-config relay auto-probe (NewAPI → Sub2API → OpenAI Billing → CPA)
  *  - `json`    : Arbitrary JSON endpoint with dot-path field extraction (OpenRouter, SiliconFlow, etc.)
  */
@@ -292,6 +293,119 @@ async function fetchNewApi(adapter, base, headers, opts) {
   return null;
 }
 
+/** Money the way this file already writes it in coverage lines: `$12.5`, `¥3`. */
+function formatMoney(amount, currency) {
+  if (currency === 'CNY') return `¥${amount}`;
+  if (currency !== 'USD') return `${amount} ${currency}`;
+  return `$${amount}`;
+}
+
+/**
+ * Standard id and labels for a short window code (`5h`, `1d`, `7d`, `30d`) such
+ * as Sub2API rate limits and CLIProxyAPI quota plugins send; null for the rest.
+ */
+function rateWindowMeta(raw) {
+  const w = String(raw || '').toLowerCase();
+  if (w === '5h') return { id: 'fiveHour', shortLabel: '5时', shortLabelEn: '5h', label: '5小时窗口', labelEn: '5-hour window' };
+  if (w === '1d' || w === 'daily') return { id: 'daily', shortLabel: '今日', shortLabelEn: '1d', label: '每日窗口', labelEn: 'Daily window' };
+  if (w === '7d' || w === 'weekly') return { id: 'weekly', shortLabel: '7天', shortLabelEn: '7d', label: '本周窗口', labelEn: 'Weekly window' };
+  if (w === '30d' || w === 'month' || w === 'monthly') return { id: 'monthly', shortLabel: '月度', shortLabelEn: 'Mo', label: '月度窗口', labelEn: 'Monthly window' };
+  return null;
+}
+
+/** `fn` over `items`, at most `limit` in flight, results in input order. */
+async function mapWithConcurrency(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next;
+      next += 1;
+      results[index] = await fn(items[index], index);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, () => worker()));
+  return results;
+}
+
+/** Expiry as a card line: the date, plus the days left when the response counts them. */
+function pushExpiryFact(facts, expiresAt, days) {
+  const ms = normalizeResetMs(expiresAt);
+  if (typeof ms !== 'number') return;
+  const gone = days !== null && days <= 0;
+  facts.push({
+    label: '到期时间',
+    labelEn: 'Expires',
+    value: new Date(ms).toISOString().slice(0, 10),
+    sub: days === null ? '' : (gone ? '已过期' : `还剩 ${days} 天`),
+    subEn: days === null ? '' : (gone ? 'expired' : `${days} days left`),
+  });
+}
+
+/**
+ * What one `/v1/usage` response carries beyond its windows, as card lines: the
+ * key's total quota and expiry, today's and total requests and spend
+ * (`actual_cost` before `cost`), and for an unrestricted key the wallet balance
+ * or the subscription's period limits. A field the response leaves out adds nothing.
+ */
+function buildSub2ApiFacts(body, currency) {
+  const facts = [];
+  const fmt = (amount) => formatMoney(round2(amount), currency);
+  const quota = body.quota && typeof body.quota === 'object' ? body.quota : null;
+  const subscription = body.subscription && typeof body.subscription === 'object' ? body.subscription : null;
+
+  const limit = toNumber(quota?.limit);
+  const used = toNumber(quota?.used);
+  const remaining = toNumber(quota?.remaining);
+  if (limit !== null && limit > 0) {
+    facts.push({
+      label: 'Key 总额度',
+      labelEn: 'Key quota',
+      value: `${fmt(used ?? 0)} / ${fmt(limit)}`,
+      sub: remaining !== null ? `剩余 ${fmt(remaining)}` : '',
+      subEn: remaining !== null ? `${fmt(remaining)} left` : '',
+    });
+  }
+
+  if (subscription) {
+    // An unrestricted subscription reports one flat `*_usage_usd` / `*_limit_usd` pair per period.
+    const left = toNumber(body.remaining);
+    if (left !== null) facts.push({ label: '订阅剩余额度', labelEn: 'Subscription remaining', value: fmt(left) });
+    for (const [period, label, labelEn] of [
+      ['daily', '每日限额', 'Daily limit'],
+      ['weekly', '每周限额', 'Weekly limit'],
+      ['monthly', '每月限额', 'Monthly limit'],
+    ]) {
+      const periodLimit = toNumber(subscription[`${period}_limit_usd`]);
+      const periodUsed = toNumber(subscription[`${period}_usage_usd`]);
+      if (periodLimit === null || periodLimit <= 0 || periodUsed === null) continue;
+      facts.push({ label, labelEn, value: `${fmt(periodUsed)} / ${fmt(periodLimit)}`, sub: `${round1(clampPct((periodUsed / periodLimit) * 100))}%` });
+    }
+    pushExpiryFact(facts, subscription.expires_at, null);
+  } else {
+    // Without a subscription an unrestricted key is pay-as-you-go, so `remaining` is the wallet balance.
+    const balance = toNumber(body.balance ?? (body.mode === 'unrestricted' ? body.remaining : null));
+    if (balance !== null) facts.push({ label: '钱包余额', labelEn: 'Wallet balance', value: fmt(balance) });
+  }
+
+  pushExpiryFact(facts, body.expires_at, toNumber(body.days_until_expiry));
+
+  for (const [key, label, labelEn] of [['today', '今日用量', 'Today'], ['total', '累计用量', 'Total']]) {
+    const usage = body.usage && typeof body.usage === 'object' ? body.usage[key] : null;
+    const requests = toNumber(usage?.requests);
+    const cost = toNumber(usage?.actual_cost ?? usage?.cost);
+    if (requests === null && cost === null) continue;
+    facts.push({
+      label,
+      labelEn,
+      value: requests !== null ? `${requests} 次请求` : fmt(cost),
+      valueEn: requests !== null ? `${requests} requests` : fmt(cost),
+      sub: requests !== null && cost !== null ? fmt(cost) : '',
+    });
+  }
+  return facts;
+}
+
 /* ============================================================================
  * Protocol 2: Sub2API (/v1/usage)
  * ========================================================================== */
@@ -304,6 +418,8 @@ export function normalizeSub2ApiUsage(adapter, body, { source, now, def }) {
   const mode = String(body.mode || '');
   const unit = body.unit == null && mode === 'quota_limited' ? 'USD' : (body.unit || 'USD');
   const currency = unit === 'credits' ? 'CR' : unit;
+  const planText = (v) => (typeof v === 'string' && v.trim() ? v.trim() : '');
+  const planName = planText(body.planName);
   const windows = [];
 
   if (Array.isArray(body.rate_limits)) {
@@ -313,16 +429,11 @@ export function normalizeSub2ApiUsage(adapter, body, { source, now, def }) {
       const rem = toNumber(rl?.remaining);
       if (lim === null || lim <= 0 || used === null) continue;
       const wRaw = String(rl.window || '').toLowerCase();
-      const wId = wRaw === '5h' ? 'fiveHour' : wRaw === '1d' ? 'daily' : wRaw === '7d' ? 'weekly' : (wRaw === '30d' || wRaw === 'month' || wRaw === 'monthly') ? 'monthly' : (wRaw || 'plan');
-      const meta = wId === 'fiveHour'
-        ? ['5时', '5h', '5小时窗口', '5-hour window']
-        : wId === 'daily'
-          ? ['今日', '1d', '每日窗口', 'Daily window']
-          : wId === 'weekly'
-            ? ['7天', '7d', '本周窗口', 'Weekly window']
-            : wId === 'monthly'
-              ? ['月度', 'Mo', '月度窗口', 'Monthly window']
-              : [wId.slice(0, 6), wId.slice(0, 6), `${wId} 窗口`, `${wId} window`];
+      const known = rateWindowMeta(wRaw);
+      const wId = known ? known.id : (wRaw || 'plan');
+      const meta = known
+        ? [known.shortLabel, known.shortLabelEn, known.label, known.labelEn]
+        : [wId.slice(0, 6), wId.slice(0, 6), `${wId} 窗口`, `${wId} window`];
       windows.push(makeWindow({
         id: wId,
         shortLabel: meta[0],
@@ -380,9 +491,10 @@ export function normalizeSub2ApiUsage(adapter, body, { source, now, def }) {
       status: 'ok',
       kind: 'plan',
       source: `${source} (sub2api)`,
-      plan: { productName: body.plan_name || def.name, version: 'Sub2API', level: mode, validEnd: '', renewAt: '' },
+      plan: { productName: planName || planText(body.plan_name) || def.name, version: 'Sub2API', level: mode, validEnd: '', renewAt: '' },
       windows,
       balance,
+      facts: buildSub2ApiFacts(body, currency),
       coverage: def.name,
       coverageEn: def.name,
       note: def.note || '数据来自 Sub2API /v1/usage。单击胶囊立即刷新。',
@@ -400,6 +512,7 @@ export function normalizeSub2ApiUsage(adapter, body, { source, now, def }) {
         source: `${source} (sub2api)`,
         plan: { productName: def.name, version: 'Sub2API', level: mode, validEnd: '', renewAt: '' },
         balance: { amount: round2(rem), currency },
+        facts: buildSub2ApiFacts(body, currency),
         coverage: def.name,
         coverageEn: def.name,
         note: def.note || '数据来自 Sub2API /v1/usage。单击胶囊立即刷新。',
@@ -414,8 +527,9 @@ export function normalizeSub2ApiUsage(adapter, body, { source, now, def }) {
       status: 'ok',
       kind: 'plan',
       source: `${source} (sub2api)`,
-      plan: { productName: `${def.name} (无限制)`, version: 'Sub2API', level: 'unrestricted', validEnd: '', renewAt: '' },
+      plan: { productName: planName ? `${def.name} · ${planName}` : `${def.name} (无限制)`, version: 'Sub2API', level: 'unrestricted', validEnd: '', renewAt: '' },
       windows: [makeWindow({ id: 'plan', shortLabel: '无限', shortLabelEn: 'Unlim', label: '无限制套餐', labelEn: 'Unrestricted', usedPercent: 0, remainingPercent: 100 })],
+      facts: buildSub2ApiFacts(body, currency),
       coverage: def.name,
       coverageEn: def.name,
       fetchedAt: now,
@@ -445,6 +559,18 @@ async function fetchSub2Api(adapter, base, headers, opts) {
 /* ============================================================================
  * Protocol 3: CPA (CLIProxyAPI / CLIProxyAPIHome / EasyCLIProxyAPI)
  * ========================================================================== */
+/** The credential family a model id belongs to, by provider name (`claude`, `codex`, `gemini`…). */
+function cpaProviderMatchesModel(provider, modelLower) {
+  const p = String(provider || '').toLowerCase();
+  if (!p) return false;
+  if (modelLower.includes('claude') && p.includes('claude')) return true;
+  if ((modelLower.includes('codex') || modelLower.includes('gpt')) && p.includes('codex')) return true;
+  if (modelLower.includes('gemini') && (p.includes('gemini') || p.includes('antigravity'))) return true;
+  if (modelLower.includes('kimi') && p.includes('kimi')) return true;
+  if (modelLower.includes('grok') && (p.includes('xai') || p.includes('grok'))) return true;
+  return false;
+}
+
 export function normalizeCpaResponse(adapter, credBody, usageBody, { source, now, def, matchCtx }) {
   // 1. CLIProxyAPIHome / CPAMP `/quota/credentials` — upstream subscription windows
   const items = Array.isArray(credBody?.items)
@@ -452,17 +578,7 @@ export function normalizeCpaResponse(adapter, credBody, usageBody, { source, now
     : (Array.isArray(credBody?.credentials) ? credBody.credentials : (Array.isArray(credBody?.data) ? credBody.data : null));
 
   if (items && items.length > 0) {
-    const modelLower = String(matchCtx?.modelId || '').toLowerCase();
-    const pick = items.find((c) => {
-      const p = String(c?.provider || '').toLowerCase();
-      if (!p) return false;
-      if (modelLower.includes('claude') && p.includes('claude')) return true;
-      if ((modelLower.includes('codex') || modelLower.includes('gpt')) && p.includes('codex')) return true;
-      if (modelLower.includes('gemini') && (p.includes('gemini') || p.includes('antigravity'))) return true;
-      if (modelLower.includes('kimi') && p.includes('kimi')) return true;
-      if (modelLower.includes('grok') && (p.includes('xai') || p.includes('grok'))) return true;
-      return false;
-    }) || items[0];
+    const pick = items.find((c) => cpaProviderMatchesModel(c?.provider, String(matchCtx?.modelId || '').toLowerCase())) || items[0];
 
     const rawWins = Array.isArray(pick?.windows)
       ? pick.windows
@@ -529,17 +645,231 @@ export function normalizeCpaResponse(adapter, credBody, usageBody, { source, now
         remainingPercent: okPct,
         used: reqs,
         total: reqs || 1,
-        unit: `reqs · ${Math.round(tokens).toLocaleString()} tok`,
+      unit: `reqs · ${Math.round(tokens).toLocaleString()} tok`,
       })],
       coverage: `${def.name} · 请求 ${reqs} (失败 ${fail}) · Token ${Math.round(tokens).toLocaleString()}`,
       coverageEn: `${def.name} · ${reqs} reqs (${fail} failed) · ${Math.round(tokens).toLocaleString()} tokens`,
-      note: def.note || '数据来自 CLIProxyAPI /v0/management/usage（代理累计用量；如需上游 5h/7d 剩余窗口请开启 CPAHome /quota/credentials）。',
-      noteEn: def.note || 'Usage from CLIProxyAPI /v0/management/usage.',
+      note: def.note || '数据来自 CLIProxyAPI 旧版接口 /v0/management/usage（代理累计用量）。上游 5h/7d 剩余窗口来自 /v0/management/quota，需要远程管理密钥。',
+      noteEn: def.note || 'Usage from the legacy CLIProxyAPI /v0/management/usage route. Upstream 5h/7d windows come from /v0/management/quota and need the management key.',
       fetchedAt: now,
     });
   }
 
   return null;
+}
+
+/* ----------------------------------------------------------------------------
+ * Official CLIProxyAPI quota routes (read-only)
+ *
+ * Upstream CLIProxyAPI reports per-credential quota through plugin routes under
+ * `/v0/management`: `GET quota/providers` lists the quota plugins, `GET
+ * auth-files` flags the credentials they cover, and `POST quota/fetch` returns
+ * one normalized payload per credential. `/quota/reset` and `/usage-queue`
+ * (which pops queued records) are write-side routes and are never called.
+ * ------------------------------------------------------------------------- */
+const CPA_MAX_QUOTA_CREDENTIALS = 8;
+const CPA_QUOTA_CONCURRENCY = 4;
+
+/**
+ * `buildAuthFileEntryLocked` sets `supports_quota: true` on a credential that a
+ * quota plugin (or, on the v0 routes, a declarative `quota_probe`) can report
+ * for. Its `quota` object is written on every entry and only holds passive
+ * observations, so it is not a capability signal.
+ */
+function cpaCredentialSupportsQuota(file) {
+  if (!file || typeof file !== 'object') return false;
+  if (file.disabled === true || file.status === 'disabled') return false;
+  if (typeof file.auth_index !== 'string' || !file.auth_index.trim()) return false;
+  return file.supports_quota === true;
+}
+
+/** `label` when the operator set one, else the auth file name without its `.json` suffix. */
+function cpaCredentialName(file) {
+  const label = String(file.label || '').trim();
+  if (label) return label;
+  return String(file.name || '').trim().replace(/\.json$/i, '') || String(file.provider || file.auth_index || '').trim();
+}
+
+/** The provider while it is unique among the reported credentials, else the name (two accounts of one provider). */
+function cpaCredentialShortName(file, providerCounts) {
+  const provider = String(file?.provider || '').trim().toLowerCase();
+  return (provider && providerCounts.get(provider) === 1 ? provider : cpaCredentialName(file)).slice(0, 10);
+}
+
+/** A `summary` metric the plugin published (balance, credits left…), formatted the way it declares. */
+function cpaSummaryFact(metric, owner) {
+  const value = toNumber(metric?.value);
+  const label = String(metric?.label || '').trim();
+  if (value === null || !label) return null;
+  const code = String(metric.currency || '').trim().toUpperCase();
+  const text = metric.format === 'currency' && code
+    ? formatMoney(round2(value), code)
+    : `${round2(value)}${metric.unit ? ` ${metric.unit}` : ''}`;
+  return { label: `${owner} · ${label}`, labelEn: `${owner} · ${label}`, value: text };
+}
+
+/**
+ * Windows and facts for every credential that answered. The credential serving
+ * the current model comes first (see the sort in `fetchCpaOfficialQuota`), so
+ * the chip's two windows are the relevant ones, and it takes the standard
+ * window ids the chip and the status bar look up; every other window gets a
+ * derived id so ids never collide.
+ */
+function buildCpaOfficialSnapshot(adapter, entries, { source, now, def, candidateCount }) {
+  const windows = [];
+  const facts = [];
+  const taken = new Set();
+  const summaries = [];
+  const providerCounts = new Map();
+  for (const entry of entries) {
+    const provider = String(entry.file.provider || '').trim().toLowerCase();
+    providerCounts.set(provider, (providerCounts.get(provider) || 0) + 1);
+  }
+
+  entries.forEach((entry) => {
+    const { file, quota } = entry;
+    const name = cpaCredentialName(file);
+    const short = cpaCredentialShortName(file, providerCounts);
+    const subscription = quota.subscription && typeof quota.subscription === 'object' ? quota.subscription : {};
+    const plan = [subscription.plan, subscription.tierName].map((v) => String(v || '').trim()).filter(Boolean).join(' · ');
+    if (plan) facts.push({ label: name, labelEn: name, value: plan });
+
+    // One window per bucket with a usable `remainingFraction` (0–1), the rule the Antigravity adapter uses.
+    (Array.isArray(quota.groups) ? quota.groups : []).forEach((group, groupIndex) => {
+      (Array.isArray(group?.buckets) ? group.buckets : []).forEach((bucket, bucketIndex) => {
+        const fraction = toNumber(bucket?.remainingFraction);
+        if (fraction === null || fraction < 0 || fraction > 1) return;
+        const code = String(bucket?.window || '').toLowerCase();
+        const meta = rateWindowMeta(code);
+        const title = (code || String(bucket?.description || '').trim() || `window ${bucketIndex + 1}`).slice(0, 24);
+        let id = null;
+        if (meta && !taken.has(meta.id)) {
+          id = meta.id;
+        } else {
+          id = `cpa_${sha16(`${file.auth_index}:${group?.displayName || ''}:${code}:${groupIndex}:${bucketIndex}`).slice(0, 8)}`;
+          if (taken.has(id)) return;
+        }
+        taken.add(id);
+        const window = makeWindow({
+          id,
+          shortLabel: `${short} ${meta ? meta.shortLabel : title.slice(0, 6)}`,
+          shortLabelEn: `${short} ${meta ? meta.shortLabelEn : title.slice(0, 6)}`,
+          label: `${name} · ${meta ? meta.label : `${title} 窗口`}`,
+          labelEn: `${name} · ${meta ? meta.labelEn : `${title} window`}`,
+          remainingPercent: clampPct(fraction * 100),
+          resetsAt: bucket?.resetTime ?? null,
+        });
+        if (window) windows.push(window);
+      });
+    });
+
+    summaries.push((Array.isArray(quota.summary) ? quota.summary : []).map((metric) => cpaSummaryFact(metric, name)).filter(Boolean));
+  });
+
+  // Plan lines come first; summary metrics then take turns so one verbose plugin cannot use up the 12-line budget.
+  for (let depth = 0; facts.length < 12; depth += 1) {
+    let added = false;
+    for (const metrics of summaries) {
+      if (metrics[depth] && facts.length < 12) {
+        facts.push(metrics[depth]);
+        added = true;
+      }
+    }
+    if (!added) break;
+  }
+
+  if (windows.length === 0 && facts.length === 0) return null;
+
+  const lead = entries[0];
+  const subscription = lead.quota.subscription && typeof lead.quota.subscription === 'object' ? lead.quota.subscription : {};
+  const leadShort = cpaCredentialShortName(lead.file, providerCounts);
+  return buildStatusSnapshot(adapter, {
+    status: 'ok',
+    kind: 'plan',
+    source: `${source} (cpa-quota)`,
+    plan: {
+      productName: entries.length > 1 ? `${def.name} · ${leadShort} +${entries.length - 1}` : `${def.name} · ${leadShort}`,
+      version: 'CLIProxyAPI',
+      tier: String(subscription.tierId || '').trim().toLowerCase(),
+      tierLabel: String(subscription.tierName || subscription.plan || '').trim(),
+      level: String(subscription.plan || '').trim(),
+      validEnd: '',
+      renewAt: '',
+    },
+    windows,
+    facts,
+    coverage: `${def.name} 上游凭据额度 (${entries.length}/${candidateCount} 凭据)`,
+    coverageEn: `${def.name} upstream credentials (${entries.length}/${candidateCount})`,
+    note: def.note || '数据来自 CLIProxyAPI 管理接口 /v0/management/quota（只读查询，不会调用 /quota/reset）。单击胶囊立即刷新。',
+    noteEn: def.note || 'Quota from the CLIProxyAPI management API /v0/management/quota (read-only; /quota/reset is never called). Click chip to refresh.',
+    fetchedAt: now,
+  });
+}
+
+/**
+ * Quota of every credential the upstream can report for. Returns no snapshot
+ * whenever the server does not offer these routes (404 / 501 / no provider) or
+ * nothing could be fetched, so the caller falls back to the panel and legacy
+ * routes unchanged; `hint` then says what the management API did answer.
+ */
+async function fetchCpaOfficialQuota(adapter, base, cpaHeaders, opts) {
+  const outcome = { snapshot: null, hint: '' };
+  // Only a caller abort ends the whole fetch; every other failure falls back to the legacy routes.
+  const fallBack = (err) => {
+    if (err?.quotaCode === 'caller_aborted' || opts.signal?.aborted) throw err;
+    const status = toNumber(err?.httpStatus);
+    if (status === 401 || status === 403) {
+      outcome.hint = `已连上 CLIProxyAPI 管理接口，但所填密钥被拒绝（HTTP ${status}）：查询额度需要远程管理的 Management Key，而不是调用模型用的 API Key`;
+    }
+    return null;
+  };
+  const request = async (path, extra = {}) => {
+    try {
+      return await fetchJson(`${base.root}/v0/management${path}`, {
+        headers: cpaHeaders, signal: opts.signal, fetchImpl: opts.fetchImpl, ...extra,
+      });
+    } catch (err) {
+      return fallBack(err);
+    }
+  };
+
+  const providers = await request('/quota/providers');
+  const providerList = Array.isArray(providers) ? providers : providers?.providers;
+  if (!Array.isArray(providerList)) return outcome;
+  if (providerList.length === 0) {
+    outcome.hint = '已连上 CLIProxyAPI 管理接口，但服务端没有可用的额度提供方（quota/providers 为空）';
+    return outcome;
+  }
+
+  const authFiles = await request('/auth-files');
+  if (authFiles === null) return outcome;
+  const modelLower = String(opts.matchCtx?.modelId || '').toLowerCase();
+  const candidates = (Array.isArray(authFiles?.files) ? authFiles.files : [])
+    .filter(cpaCredentialSupportsQuota)
+    // The credential serving the current model leads: the chip shows the first two windows.
+    .sort((a, b) => Number(cpaProviderMatchesModel(b.provider, modelLower)) - Number(cpaProviderMatchesModel(a.provider, modelLower)))
+    .slice(0, CPA_MAX_QUOTA_CREDENTIALS);
+  if (candidates.length === 0) {
+    outcome.hint = '已连上 CLIProxyAPI 管理接口，但没有可查询额度的凭据（凭据需处于启用状态且有额度插件支持）';
+    return outcome;
+  }
+
+  const fetched = await mapWithConcurrency(candidates, CPA_QUOTA_CONCURRENCY, async (file) => {
+    // `auth_index` alone is enough: the server picks the same plugin that made the credential `supports_quota`.
+    const quota = await request('/quota/fetch', {
+      method: 'POST',
+      headers: { ...cpaHeaders, 'content-type': 'application/json' },
+      body: { auth_index: file.auth_index, ...(file.provider ? { provider: file.provider } : {}) },
+    });
+    return quota && typeof quota === 'object' && !Array.isArray(quota) ? { file, quota } : null;
+  });
+  const entries = fetched.filter(Boolean);
+  if (entries.length === 0) return outcome;
+
+  outcome.snapshot = buildCpaOfficialSnapshot(adapter, entries, {
+    source: opts.source, now: opts.now, def: opts.def, candidateCount: candidates.length,
+  });
+  return outcome;
 }
 
 async function fetchCpa(adapter, base, headers, opts) {
@@ -551,6 +881,14 @@ async function fetchCpa(adapter, base, headers, opts) {
   let authErr = null;
   let credBody = null;
   let usageBody = null;
+
+  // The official routes sit behind the management auth, so they are only probed with a key at hand.
+  let officialHint = '';
+  if (Object.keys(cpaHeaders).some((name) => /^(x-management-key|authorization)$/i.test(name))) {
+    const official = await fetchCpaOfficialQuota(adapter, base, cpaHeaders, opts);
+    if (official.snapshot) return official.snapshot;
+    officialHint = official.hint;
+  }
 
   for (const p of ['/quota/credentials', '/v0/management/quota/credentials']) {
     try {
@@ -588,6 +926,8 @@ async function fetchCpa(adapter, base, headers, opts) {
   }
 
   if (authErr) throw authErr;
+  // Nothing answered anywhere: when the official routes did answer, say what they said.
+  if (officialHint) throw quotaError('unsupported', `${opts.def.name} ${officialHint}`);
   return null;
 }
 
@@ -722,10 +1062,10 @@ export function compileCustomHttpAdapter(def) {
     description: `[${protoLabel}] → ${def.url}`,
     descriptionEn: `[${protocol}] → ${def.url}`,
     setupHintZh: protocol === 'cpa'
-      ? '填写 CLIProxyAPI Management Key（本地无鉴权代理可留空）。'
+      ? '填写 CLIProxyAPI 的 Management Key（远程管理密钥，用于 /v0/management/quota 查询各凭据额度；本地无鉴权代理可留空）。'
       : '填写该中转站对应的 API Key（sk-...）。',
     setupHintEn: protocol === 'cpa'
-      ? 'Enter your CLIProxyAPI management key (optional for unauthenticated local proxies).'
+      ? 'Enter your CLIProxyAPI management key (it reads per-credential quota from /v0/management/quota; optional for unauthenticated local proxies).'
       : 'Enter the relay API key (sk-...).',
     customDef: def,
 
@@ -792,7 +1132,7 @@ export function compileCustomHttpAdapter(def) {
       if (protocol === 'cpa') {
         const res = await fetchCpa(this, base, headers, opts);
         if (res) return res;
-        throw quotaError('unsupported', `${def.name} 未响应 CPA (/quota/credentials 或 /v0/management/usage) 接口`);
+        throw quotaError('unsupported', `${def.name} 未响应 CPA 额度接口（/v0/management/quota、/quota/credentials 或 /v0/management/usage）`);
       }
 
       // protocol === 'auto': probe NewAPI → Sub2API → CPA (no duplicate NewAPI/Sub2API probes!)

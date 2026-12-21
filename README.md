@@ -6,7 +6,7 @@
 
 DeepSeek Harness（DSH）综合用量额度与交互状态栏插件。
 
-A DeepSeek Harness (DSH) plugin that shows the remaining quota of the selected model next to the model picker, a live generation-speed estimate, clickable Speed / Token / Tool dashboards (bars colored per model) and a template status bar. Reset cards are redeemed only by hand after a two-step confirmation, or by an opt-in rule that is off by default. Quota adapters for ZCode / BigModel, DeepSeek, OpenAI Codex, Anthropic Claude, Google Antigravity, GitHub Copilot, Gemini, MiniMax, Kimi, OpenRouter and more, automatic routing for all 42 DSH providers (local usage statistics where no public quota API exists), and NewAPI / Sub2API / CPA relays.
+A DeepSeek Harness (DSH) plugin that shows the remaining quota of the selected model next to the model picker, a live generation-speed estimate, clickable Speed / Token / Tool dashboards (bars colored per model), a peak-hour indicator for plans that bill more at peak hours, detail lines for what each provider reports beyond the allowance, and a template status bar. Reset cards are redeemed only by hand after a two-step confirmation, or by an opt-in rule that is off by default. Quota adapters for ZCode / BigModel, DeepSeek, OpenAI Codex, Anthropic Claude, Google Antigravity, GitHub Copilot, Gemini, MiniMax, Kimi, OpenRouter and more, automatic routing for all 42 DSH providers (local usage statistics where no public quota API exists), and NewAPI / Sub2API / CPA relays.
 
 > **参考致谢**：本插件在状态栏模板语法与交互设计上参考了 [`MannixHu/dsh-statusbar-config`](https://github.com/MannixHu/dsh-statusbar-config) 与 [`zcode-token-usage-statusbar`](https://github.com/xhwxt/zcode-token-usage-statusbar)（及 [`ByteRax/zcode-token-usage-statusbar`](https://github.com/ByteRax/zcode-token-usage-statusbar)），针对 DeepSeek Harness 0.2.x 原生 Cordis 架构全新实现，零外部运行依赖。
 
@@ -38,7 +38,7 @@ A DeepSeek Harness (DSH) plugin that shows the remaining quota of the selected m
 
 **需要填写什么**
 - 大多数供应商**不需要额外配置**：在 DSH「设置 → 模型」添加模型供应商并填入 API Key 后，插件自动复用同一份凭据；DeepSeek 账号登录以及 ZCode / Codex / Claude / Antigravity 的本机登录也会被自动识别。
-- 只想测试某一家而不加进模型列表时，在「设置 → 插件 → 用量额度与综合状态栏」的对应供应商卡片里填入凭据（凭据名以 `QUOTA_` 开头，保存在 DSH 凭据库，不写入插件设置文件）并点「测试」。可选项：MiniMax 按量余额的 Admin Key、Grok 的 Management Key + team_id、HTTP 代理。个别适配器的附加参数（NewAPI 的用户 ID、Codex 的 `accountId`、Grok 的 `team_id`、OpenCode 的 `orgId`）在该适配器「配置」的「附加参数」里以 JSON 填写，例如 `{"userId": 12}`。
+- 只想测试某一家而不加进模型列表时，在「设置 → 插件 → 用量额度与综合状态栏」的对应供应商卡片里填入凭据（凭据名以 `QUOTA_` 开头，保存在 DSH 凭据库，不写入插件设置文件）并点「测试」。可选项：MiniMax 按量余额的 Admin Key、Grok 的 Management Key + team_id、HTTP 代理。个别适配器的附加参数（NewAPI 的用户 ID、Codex 的 `accountId`、Grok 的 `team_id`、OpenCode 的 `orgId`）在该适配器「配置」的「附加参数」里以 JSON 填写，例如 `{"userId": 12}`。每个适配器的「配置」里还有「显示名称（别名）」：默认填的就是该供应商当前的名字，保持默认不会保存任何设置；改成别的名字后，额度胶囊、悬浮卡片、设置列表和「跟随模型」下拉都显示别名（NewAPI 不填别名时默认取站点自己的系统名称）。
 
 **读取哪些文件**（均为只读）
 - DSH 凭据库中的供应商 Key，以及 DSH 会话日志 `$DSH_HOME/sessions/*/*/session.v*.jsonl.zstd`（用于 Token、首字延迟与速度统计）。
@@ -80,8 +80,11 @@ A DeepSeek Harness (DSH) plugin that shows the remaining quota of the selected m
      - **Kimi (`kimi`)** — Kimi Code 订阅窗口，自动回落 Moonshot PAYG 余额
      - **GitHub Copilot (`copilot`)** — 月度高级请求额度与余量
      - **Antigravity (`antigravity`)** — 只读系统钥匙串中的登录令牌（或 Antigravity 运行时的本地接口），显示 Gemini 与 Claude/GPT 两组模型的 5 小时 / 周窗口
-     - **NewAPI 用户余额 (`newapi`)** — 用个人访问令牌（「个人设置 → 系统访问令牌」）读取 `/api/user/self`，显示账户的剩余额度、已用额度、分组与请求数。站点地址取该适配器的 Base URL，留空则取当前模型供应商的地址，因此无论中转供应商在 DSH 里叫什么都会自动匹配。v0.8 / v0.9 站点还要求请求头 `New-Api-User`，需在「附加参数」里填 `{"userId": <用户 ID>}`，缺失或不匹配时插件会明确提示。按官方源码（v0.8.0、v0.9.0 与当前开发分支）实现，尚未在真实站点实测。
+     - **NewAPI 用户余额 (`newapi`)** — 用个人访问令牌（「个人设置 → 系统访问令牌」）读取 `/api/user/self`，显示账户的剩余额度、累计已用、今日已用、分组与请求数，并以明细行列出邀请返利、分组倍率、最多 5 个启用令牌的额度与到期、订阅额度与下次重置（均为可选请求，站点或令牌不支持时只缺对应那一行）。站点地址取该适配器的 Base URL，留空则取当前模型供应商的地址，因此无论中转供应商在 DSH 里叫什么都会自动匹配。v0.8 / v0.9 站点还要求请求头 `New-Api-User`，需在「附加参数」里填 `{"userId": <用户 ID>}`，缺失或不匹配时插件会明确提示。胶囊与卡片上的名称默认取站点自己的系统名称，也可在该适配器「配置」的「显示名称（别名）」里指定。余额显示已由用户在真实站点确认可用（issue #1）；「今日已用」读 `/api/log/self/stat`、按本机时区的当天零点起算，按官方源码实现，尚待真实站点确认。
      - **Gemini (`gemini`)** / **Grok (`grok`)** / **Oh My Pi (`oh-my-pi`)** / **WorkBuddy (`workbuddy`)** — Gemini Code Assist 按模型的额度桶；Grok 在配置 Management Key + team_id 后读取官方账务；Oh My Pi 通过官方 `omp usage --json`；WorkBuddy 读取本机消费记录。均支持自定义端点、脚本覆写与零代码 HTTP 拓展
+    - **明细行**：适配器把额度之外还能拿到的账户信息列成一行行的「明细」，直接显示在悬浮卡片里，都用现有凭据，拿不到就不显示：OpenRouter 的组织 / 工作区预算与重置时间、BYOK 用量、Key 到期、授予额度；Gemini 的 Google One AI 点数与不可用档位原因；StepFun 的可调用状态；MiniMax 的窗口重置时间与已用尽提示；Ollama Cloud 的近 30 天 / 近 7 天花费与花费最高的模型；OpenCode 的 Key 到期；Kimi 的欠费提示；NewAPI 的令牌、返利、分组倍率与订阅；Sub2API 的 Key 额度、今日与累计花费、钱包余额或订阅限额；CPA 各凭据的套餐与余额指标；Oh My Pi 的套餐名、绝对用量与数据时间。
+    - **高峰时段提示**：智谱 GLM Coding Plan、StepFun Step Plan 与 DeepSeek 在高峰时段扣减更多额度或按更高价格计费。卡片上标明当前是否处于高峰、下一次切换时间与差异，按各家官方规则、以北京时间为准：智谱的高峰为周一至周五 14:00–18:00，其余时段按基础积分的 50% 抵扣；StepFun 与 DeepSeek 为周一至周五 9:00–12:00、14:00–18:00，分别为低谷扣减的 2 倍与空闲价的两倍。DeepSeek 的规则不含中国法定节假日，已内置 2026、2027 两年的国务院放假安排。
+    - **管理密钥账单（账单附加适配器）**：为 OpenAI（组织 Admin Key）、Anthropic（Admin Key）、GitHub Copilot（个人 PAT）、MiniMax、Kimi / Moonshot（Admin Key）与 xAI（Management Key）各提供一个内置的账单适配器。它们不参与自动路由：在设置里填入密钥后，对应供应商的额度卡片会自动追加账单明细（近 7 天费用与用量、消费上限、余额拆分、本期账单等），也可在「跟随模型」下拉里单独查看。账单数据按天变化，插件缓存 10 分钟；接口失败不影响原有读数。
    - **缺 Key 明确提示**：拉取额度前会先检查对应凭据；未配置时胶囊显示「待配置」，浮层会直接列出需要填写的 `QUOTA_*` 凭据名、可用的环境变量名以及该厂家的获取方式（例如 `未配置 MiniMax 凭据（凭据名 QUOTA_MINIMAX_API_KEY），或设置环境变量 $MINIMAX_API_KEY / $MINIMAX_CODING_API_KEY…`）。
    - **重置卡 / 重置券统一展示**：ZCode 重置卡、Codex 重置券（含每张的到期时间）、Claude 限额重置（Limit resets 与每周会话重置）在胶囊与悬浮卡片中统一显示可用张数、类型与最早到期时间。ZCode 与 Codex 的卡片可在浮层里经二次确认后手动使用，也可配置默认关闭的自动使用规则，边界与保护措施见上方「重置卡核销」。
    - **Key 有效但没有套餐也会说清楚**：例如 MiniMax 按量付费 Key 未订阅 M Plan（官方错误码 `2062`）时不再显示「查询失败」，而是明确提示原因并改为展示本机用量；Kimi 非会员 Key 会标明显示的是 Moonshot 按量付费钱包余额（含现金 / 代金券分项）。
@@ -108,24 +111,25 @@ A DeepSeek Harness (DSH) plugin that shows the remaining quota of the selected m
 | --- | --- | --- | --- |
 | ZCode / BigModel (`zcode-bigmodel`) | ✅ 5 小时 + 本周窗口 + 套餐有效期（已实测）+ **重置卡**（可手动或按规则自动使用，需本机 ZCode 登录态） | ✅ 来自 DSH 会话日志 | `ZAI_CODING_CN_API_KEY` 或 ZCode 本机 OAuth |
 | DeepSeek (`deepseek`) | ✅ API Key 余额 / ✅ 账号登录充值+赠送钱包（两者同时配置时按当前路由精确分流，单配其一自动回落） | ✅ | `DEEPSEEK_API_KEY` / DeepSeek 账号登录 |
-| OpenRouter (`openrouter`) | ✅ `/api/v1/key` 的 Key 限额（每日/周/月重置）、累计用量与免费模型每日请求；Management Key 另取 `/api/v1/credits` 账户余额 | ✅ | 自动复用 DSH `OPENROUTER_API_KEY` |
+| OpenRouter (`openrouter`) | ✅ `/api/v1/key` 的 Key 限额（每日/周/月重置）、累计用量与免费模型每日请求；Management Key 另取 `/api/v1/credits` 账户余额；明细行另列组织 / 工作区预算（已用 / 上限 / 剩余 / 重置）、BYOK 用量、Key 到期与授予额度 | ✅ | 自动复用 DSH `OPENROUTER_API_KEY` |
 | SiliconFlow (`siliconflow`) | ℹ️ 官方已于 2026-08-14 停用 `/v1/user/info` 余额接口（国内站与国际站均是），且暂无替代的公开余额接口；现在展示本机用量 | ✅ | `SILICONFLOW_API_KEY` |
-| OpenCode / OpenCode Go (`opencode`) | ✅ 官方 `/inference/go/v1/usage` 的滚动 5 小时 / 周 / 月窗口（旧版 `/zen/go/v1/usage` 与控制台接口作回落） | ✅ | 自动复用 DSH `OPENCODE_API_KEY` |
-| StepFun (`stepfun`) | ✅ `/step_plan/v1/usage` 的月度 Credit 池、加油包与有效期；未订阅时回落 `/v1/accounts` 按量余额 | ✅ | `STEPFUN_API_KEY` |
-| Ollama Cloud (`ollama`) | ✅ `/api/balance`：新套餐的月度额度与周期、旧套餐的 5h·7d 窗口，以及已购买 credits | ✅ | `OLLAMA_API_KEY` |
+| OpenCode / OpenCode Go (`opencode`) | ✅ 官方 `/inference/go/v1/usage` 的滚动 5 小时 / 周 / 月窗口（旧版 `/zen/go/v1/usage` 与控制台接口作回落）；明细行另列 Key 到期时间 | ✅ | 自动复用 DSH `OPENCODE_API_KEY` |
+| StepFun (`stepfun`) | ✅ `/step_plan/v1/usage` 的月度 Credit 池、加油包与有效期；未订阅时回落 `/v1/accounts` 按量余额；明细行另列当前是否可调用及原因 | ✅ | `STEPFUN_API_KEY` |
+| Ollama Cloud (`ollama`) | ✅ `/api/balance`：新套餐的月度额度与周期、旧套餐的 5h·7d 窗口，以及已购买 credits；明细行另列 `/api/usage` 的近 30 天 / 近 7 天花费与花费最高的模型 | ✅ | `OLLAMA_API_KEY` |
 | Grok (`grok`) | ℹ️ 推理 Key 无余额接口（官方），展示本机用量；配置 Management Key + team_id 后读取官方 Management API 的消费限额与预付余额 | ✅ | `QUOTA_GROK_MANAGEMENT_KEY` / `XAI_MANAGEMENT_API_KEY` + `XAI_TEAM_ID` |
-| Oh My Pi (`oh-my-pi`) | ✅ 官方 `omp usage --json` 中已登录供应商的额度窗口（该 JSON 结构未公开，解析尽量宽容；识别不了时会列出返回的字段名） | ✅ | 安装并登录 omp |
+| Oh My Pi (`oh-my-pi`) | ✅ 官方 `omp usage --json` 中已登录供应商的额度窗口（兼容扁平与嵌套两种输出结构；该 JSON 结构未公开，解析尽量宽容，识别不了时会列出返回的字段名），明细行另列套餐名、带单位的绝对用量与数据时间；调用带 `--no-extensions`，旧版 omp 不识别时自动改用原命令行 | ✅ | 安装并登录 omp |
 | WorkBuddy (`workbuddy`) | ℹ️ 官方无余额接口；读取本机 `workbuddy.db` 的累计积分与请求消耗，剩余积分需在应用内查看 | ✅ | 自动检测 `~/.workbuddy` |
-| NewAPI / OneAPI / Sub2API / CPA (`custom:*` 与 DSH 自定义 API) | ✅ 内置 `newapi`（`/api/usage/token` + OpenAI 账单回落）、`sub2api`（`/v1/usage`）、`cpa`（`/quota/credentials` + `/v0/management/usage`）与 `auto` 自动探测 | ✅ | 直接复用 DSH「设置 → 模型」的 Base URL 与 API Key，或在拓展页手动配置 |
-| NewAPI 用户余额 (`newapi`) | ✅ 个人访问令牌读取 `/api/user/self` 的账户剩余额度、已用额度与请求数（按官方源码实现，未在真实站点实测；v0.8 / v0.9 站点需另填用户 ID） | — | `QUOTA_NEWAPI_ACCESS_TOKEN` 或 `NEWAPI_ACCESS_TOKEN`；站点地址取该适配器的 Base URL，留空则取当前模型供应商的地址 |
+| NewAPI / OneAPI / Sub2API / CPA (`custom:*` 与 DSH 自定义 API) | ✅ 内置 `newapi`（`/api/usage/token` + OpenAI 账单回落）、`sub2api`（`/v1/usage` 的窗口，另列 Key 额度与到期、今日与累计花费、钱包余额或订阅限额）、`cpa`（优先走上游官方的 `/v0/management/quota/providers`、`auth-files` 与 `quota/fetch`，按凭据列出各窗口；旧版 `/v0/management/usage` 与管理面板的 `/quota/credentials` 作回落）与 `auto` 自动探测 | ✅ | 直接复用 DSH「设置 → 模型」的 Base URL 与 API Key，或在拓展页手动配置 |
+| NewAPI 用户余额 (`newapi`) | ✅ 个人访问令牌读取 `/api/user/self` 的账户剩余额度、累计已用、请求数与分组，以及 `/api/log/self/stat` 的今日已用，明细行另列邀请返利、分组倍率、各令牌额度与到期、订阅额度（仅较新版本有）（余额显示已在真实站点确认；今日已用按官方源码实现，待确认；v0.8 / v0.9 站点需另填用户 ID） | — | `QUOTA_NEWAPI_ACCESS_TOKEN` 或 `NEWAPI_ACCESS_TOKEN`；站点地址取该适配器的 Base URL，留空则取当前模型供应商的地址；显示名称默认取站点系统名称，可在「配置」里用别名指定 |
 | 其余全部 DSH 第三方提供商（共 42 家：Groq / Mistral / Together / Fireworks / Cerebras / Bedrock / Azure / Vertex / NVIDIA / HuggingFace / Cloudflare / Vercel AI Gateway / Qwen Token Plan / Xiaomi MiMo / OpenAI / Anthropic API Key 等） | 🔄 自动同步 DSH 凭据与地址：若指向中转站自动探测余额；纯推理官方站展示本机 DSH 实时用量（`telemetry` 态） | ✅ | 自动复用 DSH「设置 → 模型」中对应的 `apiKeyEnv` |
 | 全部 4 种 DSH 自定义模型 API 协议（`openai-completions`、`openai-responses`、`anthropic-messages`、`google-generative-ai`） | ✅ 自动复用 DSH Base URL 与 Key 探测中转余额；纯推理网关展示协议标识与本机 DSH 实时用量 | ✅ | 自动复用 DSH「设置 → 模型」配置，零重复填 Key |
-| Codex (`codex`) | ✅ ChatGPT 速率窗口（Free 月度 / Plus 5h+周 / Pro 单周）+ **重置券**张数与到期时间，可手动或按规则自动使用（需可达 `chatgpt.com`） | ✅ | `~/.codex/auth.json` 或 `QUOTA_CODEX_OAUTH_TOKEN` |
+| 管理密钥账单（`openai-billing`、`anthropic-billing`、`copilot-billing`、`minimax-billing`、`kimi-billing`、`xai-billing`） | ✅ 作为账单附加适配器，把明细追加到对应供应商的卡片：OpenAI 近 7 天费用 / 用量 / 消费上限；Anthropic 近 7 天用量 / 费用；GitHub Copilot 本月与上月 AI credits 及用量最高的模型（不估算余量）；MiniMax 昨日与近 7 天花费、余额拆分；Kimi 累计充值 / 消费、近 7 天用量、组织限速；xAI 本期账单与已发放额度 | — | 依次为 `QUOTA_OPENAI_ADMIN_KEY`、`QUOTA_ANTHROPIC_ADMIN_KEY`、`QUOTA_GITHUB_PAT`、`QUOTA_MINIMAX_ADMIN_KEY`、`QUOTA_KIMI_ADMIN_KEY`、`QUOTA_GROK_MANAGEMENT_KEY`（xAI 与 Grok 共用一把），或对应环境变量 |
+| Codex (`codex`) | ✅ ChatGPT 速率窗口（Free 月度 / Plus 5h+周 / Pro 单周）+ **重置券**张数与到期时间，可手动或按规则自动使用（需可达 `chatgpt.com`）；明细行另列个人消费上限、额度用尽原因与 Credits 状态，额外的限额桶各成一个窗口 | ✅ | `~/.codex/auth.json` 或 `QUOTA_CODEX_OAUTH_TOKEN` |
 | Claude (`claude`) | ✅ Pro / Max 5x·20x / Team 的 5h、7d、Sonnet、Opus、OAuth 应用窗口 + **限额重置**（Limit resets，含每周会话重置） | ✅ | `~/.claude/.credentials.json` 或 `QUOTA_CLAUDE_OAUTH_TOKEN` |
-| MiniMax (`minimax`) | ✅ M Plan 5 小时 / 每周窗口（按模型分行、按模型分缓存）；未订阅的按量付费 Key → 明确提示 + 本机用量，配置 Admin Key 后显示 `/v1/admin/balance` 钱包余额 | ✅ | `MINIMAX_API_KEY` / `MINIMAX_CN_API_KEY`；余额另需 `MINIMAX_ADMIN_API_KEY`（国际站 `MINIMAX_IO_ADMIN_API_KEY`） |
-| Kimi (`kimi`) | ✅ Kimi Code 5 小时 / 周 / 月窗口（两种返回形态）+ 加油包余额；非会员 Key 回落 Moonshot 按量余额（国内 `.cn` / 国际 `.ai`） | ✅ | `KIMI_CODING_API_KEY` / `MOONSHOT_API_KEY` |
+| MiniMax (`minimax`) | ✅ M Plan 5 小时 / 每周窗口（按模型分行、按模型分缓存）；未订阅的按量付费 Key → 明确提示 + 本机用量，配置 Admin Key 后显示 `/v1/admin/balance` 钱包余额；明细行补窗口的重置时间并在已用尽时提示 | ✅ | `MINIMAX_API_KEY` / `MINIMAX_CN_API_KEY`；余额另需 `MINIMAX_ADMIN_API_KEY`（国际站 `MINIMAX_IO_ADMIN_API_KEY`） |
+| Kimi (`kimi`) | ✅ Kimi Code 5 小时 / 周 / 月窗口（两种返回形态）+ 加油包余额；非会员 Key 回落 Moonshot 按量余额（国内 `.cn` / 国际 `.ai`），欠费时明确提示 | ✅ | `KIMI_CODING_API_KEY` / `MOONSHOT_API_KEY` |
 | Antigravity (`antigravity`) | ✅ Gemini 与 Claude/GPT 两组的 5 小时 / 周窗口（只读系统钥匙串登录令牌，Antigravity 关闭时也可查询；无重置卡机制） | ✅ | 登录 Antigravity（桌面版或 agy CLI）后自动读取 |
-| Gemini (`gemini`) | ✅ Gemini Code Assist 各模型的剩余额度与重置时间（先 `loadCodeAssist` 取项目）；API Key 模式展示本机用量 | ✅ | `~/.gemini/oauth_creds.json` 或 `QUOTA_GEMINI_OAUTH_TOKEN` |
+| Gemini (`gemini`) | ✅ Gemini Code Assist 各模型的剩余额度与重置时间（先 `loadCodeAssist` 取项目）；明细行另列 Google One AI 点数与不可用档位的原因；API Key 模式展示本机用量 | ✅ | `~/.gemini/oauth_creds.json` 或 `QUOTA_GEMINI_OAUTH_TOKEN` |
 | GitHub Copilot (`copilot`) | ✅ 月度额度池：对话 / 代码补全 / 高级请求（按 Token 计费的账号显示 credits；不适用的高级请求池不会再被误显示为「已用 100%」） | ✅ | 自动复用 DSH `GITHUB_COPILOT_API_KEY`，或 `QUOTA_COPILOT_TOKEN` / Copilot CLI 登录 |
 | 自定义 HTTP / 脚本 / Cordis 适配器 | 由适配器定义 | ✅ | 由适配器定义 |
 

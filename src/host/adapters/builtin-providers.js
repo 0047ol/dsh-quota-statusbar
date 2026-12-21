@@ -100,6 +100,44 @@ function parseCurrency(val, hint = 'CNY') {
   return null;
 }
 
+/** `2026-12-21 15:04` in the host's local time, the stamp the NewAPI facts use. */
+function localStamp(ms) {
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad2 = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+/**
+ * An optional request: any failure yields null, except a call the caller cancelled,
+ * which stays cancelled so the registry does not cache a half-fetched snapshot.
+ */
+async function optionalJson(url, opts) {
+  try {
+    return await fetchJson(url, opts);
+  } catch (err) {
+    if (err?.quotaCode === 'caller_aborted' || opts?.signal?.aborted) throw err;
+    return null;
+  }
+}
+
+/**
+ * A key's expiry, only when the service reports one. An expired key is an error
+ * state and one that lapses within a week is worth a warning.
+ */
+function keyExpiryFact(expiresAt, now) {
+  const ms = normalizeResetMs(expiresAt);
+  if (ms === null) return null;
+  if (typeof ms !== 'number') return { label: 'Key 到期时间', labelEn: 'Key expires', value: String(ms).slice(0, 32) };
+  const daysLeft = (ms - now) / 86_400_000;
+  return {
+    label: 'Key 到期时间',
+    labelEn: 'Key expires',
+    value: localStamp(ms),
+    ...(daysLeft <= 0 ? { tone: 'high' } : (daysLeft <= 7 ? { tone: 'mid' } : {})),
+  };
+}
+
 /* ============================================================================
  * 1. DeepSeek (API-key balance + signed-in account wallet balance)
  * ========================================================================== */
@@ -441,6 +479,54 @@ function formatCodexTier(raw) {
  * Add per-credit status and expiry (read-only) from
  * `GET /backend-api/wham/rate-limit-reset-credits` to the summary counts.
  */
+/**
+ * Spend limit and hold-back reasons of a ChatGPT account, as `wham/usage` reports them
+ * (`spend_control` and `rate_limit_reached_type`; names from codex's backend client). Only an
+ * account that set a limit has `individual_limit`, so each line appears only when it applies.
+ */
+export function codexSpendFacts(body, credits) {
+  const facts = [];
+  const spend = body?.spend_control && typeof body.spend_control === 'object' ? body.spend_control : null;
+  const limit = spend?.individual_limit && typeof spend.individual_limit === 'object' ? spend.individual_limit : null;
+  if (limit && limit.used != null && limit.limit != null) {
+    const amount = (v) => (String(limit.unit).toLowerCase() === 'usd' ? `$${v}` : `${v} credits`);
+    const left = toNumber(limit.remaining_percent);
+    const resetAt = toNumber(limit.reset_at);
+    const reset = resetAt !== null && resetAt > 0 ? localStamp(resetAt * 1000) : '';
+    facts.push({
+      label: '个人消费上限',
+      labelEn: 'Spend limit',
+      value: `已用 ${amount(limit.used)} / ${amount(limit.limit)}`,
+      valueEn: `${amount(limit.used)} used of ${amount(limit.limit)}`,
+      sub: [left !== null ? `剩余 ${left}%` : '', reset ? `重置 ${reset}` : ''].filter(Boolean).join(' · '),
+      subEn: [left !== null ? `${left}% left` : '', reset ? `resets ${reset}` : ''].filter(Boolean).join(' · '),
+      ...(spend.reached === true || (left !== null && left <= 0) ? { tone: 'high' } : (left !== null && left <= 20 ? { tone: 'mid' } : {})),
+    });
+  } else if (spend?.reached === true) {
+    facts.push({ label: '消费上限', labelEn: 'Spend limit', value: '已达到上限', valueEn: 'reached', tone: 'high' });
+  }
+
+  // Credits the account holds. A balance is already the card's balance; unlimited and "none" are said here.
+  if (credits && typeof credits === 'object') {
+    if (credits.unlimited === true && toNumber(credits.balance) === null) {
+      facts.push({ label: 'Credits', labelEn: 'Credits', value: '无限', valueEn: 'unlimited' });
+    } else if (credits.has_credits === false) {
+      facts.push({ label: 'Credits', labelEn: 'Credits', value: '无', valueEn: 'none' });
+    }
+  }
+
+  // Why the account is held back, when it is not the ordinary rate limit.
+  const kind = String(body?.rate_limit_reached_type?.kind || '').toLowerCase().replace(/-/g, '_');
+  const reasons = {
+    workspace_owner_credits_depleted: ['工作区所有者的 Credits 已用完', "The workspace owner's credits are depleted"],
+    workspace_member_credits_depleted: ['工作区成员的 Credits 已用完', "The workspace member's credits are depleted"],
+    workspace_owner_usage_limit_reached: ['工作区所有者已达用量上限', 'The workspace owner reached its usage limit'],
+    workspace_member_usage_limit_reached: ['工作区成员已达用量上限', 'The workspace member reached its usage limit'],
+  };
+  if (reasons[kind]) facts.push({ label: '额度用尽原因', labelEn: 'Held back because', value: reasons[kind][0], valueEn: reasons[kind][1], tone: 'high' });
+  return facts;
+}
+
 export function enrichCodexResetCards(summary, detail, now = Date.now()) {
   const list = (Array.isArray(detail?.credits) ? detail.credits : []).filter((c) => c && typeof c === 'object');
   const expiryOf = (c) => (c.expires_at ? Date.parse(c.expires_at) : NaN);
@@ -603,6 +689,29 @@ export const codexAdapter = {
       }));
     }
 
+    // Extra limit buckets (`additional_rate_limits`, e.g. `codex_other`), one window per side.
+    for (const extra of Array.isArray(body?.additional_rate_limits) ? body.additional_rate_limits : []) {
+      const name = String(extra?.limit_name || extra?.metered_feature || '').trim();
+      if (!name) continue;
+      for (const [side, w] of [['p', extra?.rate_limit?.primary_window], ['s', extra?.rate_limit?.secondary_window]]) {
+        const pct = toNumber(w?.used_percent);
+        if (pct === null) continue;
+        const meta = classifyRateWindow(w.limit_window_seconds, 'weekly');
+        const id = `extra_${name.replace(/[^a-zA-Z0-9]+/g, '_').slice(0, 24)}_${side}`;
+        if (seenIds.has(id)) continue;
+        seenIds.add(id);
+        windows.push(makeWindow({
+          id,
+          shortLabel: `${name.slice(0, 12)} ${meta.shortLabel}`,
+          shortLabelEn: `${name.slice(0, 12)} ${meta.shortLabelEn}`,
+          label: `${name} · ${meta.label}`,
+          labelEn: `${name} · ${meta.labelEn}`,
+          usedPercent: pct,
+          resetsAt: w.reset_at ?? (toNumber(w.reset_after_seconds) ? now + w.reset_after_seconds * 1000 : null),
+        }));
+      }
+    }
+
     // Optional extra credits (overage / credit pack)
     let balance = null;
     const credits = body?.credits;
@@ -642,6 +751,9 @@ export const codexAdapter = {
       }
     }
 
+    // The spend limit an account may have set, and why the account is held back when it is.
+    const codexFacts = codexSpendFacts(body, credits);
+
     if (windows.length === 0 && !balance) {
       throw quotaError('parse_error', 'Codex response contained no rate_limit windows');
     }
@@ -661,6 +773,7 @@ export const codexAdapter = {
       plan: { productName: planName, tier, tierLabel, version: '', level: tier, validEnd, renewAt: '' },
       windows,
       balance,
+      facts: codexFacts,
       resetCards,
       coverage: windowSummaryZh,
       coverageEn: `${planName} subscription pool`,
@@ -982,6 +1095,11 @@ const MINIMAX_PLAN_PATHS = Object.freeze([
   '/v1/api/openplatform/coding_plan/remains',
   '/v1/token_plan/remains',
 ]);
+/**
+ * Documented usage endpoint (M Plan → usage rules). The count-based endpoints above
+ * omit the reset times and never say whether a window is exhausted; this one does.
+ */
+const MINIMAX_REMAINS_PERCENT_PATH = '/backend/account/token_plan/remains_percent';
 /** Fixed official hosts per site — never derived from untrusted input. */
 const MINIMAX_SITES = Object.freeze({
   cn: Object.freeze({
@@ -1113,7 +1231,8 @@ function selectMinimaxRow(entries, activeModel, opts = {}) {
   return entries.find(usable) || null;
 }
 
-function buildMinimaxWindows(entry, opts = {}) {
+/** `fallback` is what the remains_percent endpoint reported, used only where the row has no reset time. */
+function buildMinimaxWindows(entry, opts = {}, fallback = null) {
   const { row } = entry;
   const windows = [];
   const spanSec = (startKey, endKey) => {
@@ -1135,7 +1254,7 @@ function buildMinimaxWindows(entry, opts = {}) {
       used: interval.used,
       remaining: interval.remaining,
       total: interval.total,
-      resetsAt: row.end_time ?? null,
+      resetsAt: row.end_time ?? fallback?.intervalEnd ?? null,
     }));
   }
 
@@ -1155,10 +1274,76 @@ function buildMinimaxWindows(entry, opts = {}) {
       used: weekly.used,
       remaining: weekly.remaining,
       total: weekly.total,
-      resetsAt: row.weekly_end_time ?? row.week_end_time ?? null,
+      resetsAt: row.weekly_end_time ?? row.week_end_time ?? fallback?.weeklyEnd ?? null,
     }));
   }
   return windows;
+}
+
+/**
+ * What the documented remains_percent endpoint adds to the primary endpoints: it
+ * always names both reset times and is the only one that says whether a window is
+ * exhausted. It only ever fills gaps, so any failure simply yields null.
+ */
+async function fetchMinimaxRemainsPercent(runtime, source, site, signal, matchCtx) {
+  // The documented example lives on api.minimax.cn while the primary CN host is
+  // api.minimaxi.com; both are fixed official hosts and tried in that order.
+  const origins = [...new Set(source.isOfficial === false ? [source.baseUrl] : [source.baseUrl, site.adminOrigin])];
+  for (const origin of origins) {
+    let body;
+    try {
+      body = await fetchJson(`${origin}${MINIMAX_REMAINS_PERCENT_PATH}`, {
+        headers: { authorization: `Bearer ${source.token}` },
+        signal,
+        fetchImpl: runtime.fetchImpl,
+      });
+    } catch (err) {
+      if (err?.quotaCode === 'caller_aborted' || signal?.aborted) throw err;
+      // Only a missing or malformed endpoint is worth another host; every other answer would repeat.
+      const endpointGone = err?.httpStatus === 404 || err?.httpStatus === 405 || err?.httpStatus === 410;
+      if (!endpointGone && err?.quotaCode !== 'parse_error') return null;
+      continue;
+    }
+    // Business codes are account-level (0 success, 1016 invalid key, 1003 no permission): nothing to add.
+    const code = toNumber(body?.base_resp?.status_code);
+    if (!body || typeof body !== 'object' || (code !== null && code !== 0)) return null;
+    const row = selectMinimaxRow(collectMinimaxRows(body), matchCtx?.modelId)?.row;
+    if (!row) return null;
+    return {
+      intervalEnd: normalizeResetMs(row.end_time),
+      weeklyEnd: normalizeResetMs(row.weekly_end_time ?? row.week_end_time),
+      intervalExhausted: toNumber(row.current_interval_status ?? row.interval_status) === 2,
+      weeklyExhausted: toNumber(row.current_weekly_status ?? row.weekly_status) === 2,
+    };
+  }
+  return null;
+}
+
+/** Windows the plan reports as exhausted (status 2); the percentages alone do not say so. */
+function minimaxWindowFacts(row, percent) {
+  const facts = [];
+  const windows = [
+    ['5 小时窗口', '5-hour window',
+      toNumber(row?.current_interval_status ?? row?.interval_status) === 2 || percent?.intervalExhausted === true,
+      normalizeResetMs(row?.end_time) ?? percent?.intervalEnd ?? null],
+    ['周窗口', 'Weekly window',
+      toNumber(row?.current_weekly_status ?? row?.weekly_status) === 2 || percent?.weeklyExhausted === true,
+      normalizeResetMs(row?.weekly_end_time ?? row?.week_end_time) ?? percent?.weeklyEnd ?? null],
+  ];
+  for (const [label, labelEn, exhausted, resetsAt] of windows) {
+    if (!exhausted) continue;
+    const reset = typeof resetsAt === 'number' ? localStamp(resetsAt) : '';
+    facts.push({
+      label,
+      labelEn,
+      value: '额度已用尽',
+      valueEn: 'Quota exhausted',
+      sub: reset ? `${reset} 重置` : '',
+      subEn: reset ? `resets ${reset}` : '',
+      tone: 'high',
+    });
+  }
+  return facts;
 }
 
 function localDateString(ms) {
@@ -1386,7 +1571,8 @@ export const minimaxAdapter = {
 
       const metricOpts = { usageCountIsRemaining: !url.includes('/token_plan/remains') };
       const entry = selectMinimaxRow(collectMinimaxRows(body), matchCtx?.modelId, metricOpts);
-      const windows = entry ? buildMinimaxWindows(entry, metricOpts) : [];
+      const percent = entry ? await fetchMinimaxRemainsPercent(runtime, source, site, signal, matchCtx) : null;
+      const windows = entry ? buildMinimaxWindows(entry, metricOpts, percent) : [];
       if (windows.length > 0) {
         return buildStatusSnapshot(this, {
           status: 'ok',
@@ -1394,6 +1580,7 @@ export const minimaxAdapter = {
           source: source.source,
           plan: minimaxPlanInfo(body, 'MiniMax M Plan'),
           windows,
+          facts: minimaxWindowFacts(entry.row, percent),
           coverage: 'MiniMax M Plan 套餐池',
           coverageEn: 'MiniMax M Plan pool',
           note: '额度池为账号级共享。单击胶囊立即刷新。',
@@ -1569,6 +1756,18 @@ export const kimiAdapter = {
       const n = toNumber(rawVal);
       return n !== null ? { label, labelEn, amount: round2(n) } : null;
     };
+    // A negative cash balance is an unpaid debt; `available_balance` is then the vouchers alone.
+    const owed = toNumber(src?.cash_balance);
+    const facts = owed !== null && owed < 0
+      ? [{
+          label: '欠费',
+          labelEn: 'Arrears',
+          value: `${currency === 'USD' ? '$' : '¥'}${Math.abs(round2(owed)).toFixed(2)}`,
+          sub: '现金余额为负，可用余额仅剩代金券',
+          subEn: 'Cash balance is negative; only vouchers are left to spend',
+          tone: 'high',
+        }]
+      : [];
     return buildStatusSnapshot(this, {
       status: 'ok',
       kind: 'balance',
@@ -1583,6 +1782,7 @@ export const kimiAdapter = {
           part(src?.voucher_balance, '代金券', 'Vouchers'),
         ].filter(Boolean),
       },
+      facts,
       coverage: 'Moonshot 按量付费钱包余额（Kimi Code 会员窗口需会员 Key）',
       coverageEn: 'Moonshot pay-as-you-go wallet (Kimi Code membership windows need a membership key)',
       note: authRejected
@@ -1784,6 +1984,52 @@ export const copilotAdapter = {
 /* ============================================================================
  * 7. Gemini (Google Gemini / Gemini CLI)
  * ========================================================================== */
+
+/**
+ * The AI credits and the tiers `loadCodeAssist` says this account cannot use. The
+ * current tier itself is already the plan badge, so it is not repeated here.
+ */
+function geminiCodeAssistFacts(load) {
+  const facts = [];
+  if (!load || typeof load !== 'object') return facts;
+
+  // Credits are summed per type; a type the current tier reports is not added
+  // again from the paid tier, which describes the same account.
+  const credits = new Map();
+  for (const [index, tier] of [load.currentTier, load.paidTier].entries()) {
+    for (const credit of Array.isArray(tier?.availableCredits) ? tier.availableCredits : []) {
+      const type = String(credit?.creditType || '').trim();
+      const amount = toNumber(credit?.creditAmount);
+      if (!type || amount === null || (index === 1 && credits.has(type))) continue;
+      credits.set(type, (credits.get(type) || 0) + amount);
+    }
+  }
+  for (const [type, amount] of credits) {
+    const googleOne = type === 'GOOGLE_ONE_AI';
+    facts.push({
+      label: googleOne ? 'Google One AI 点数' : type,
+      labelEn: googleOne ? 'Google One AI credits' : type,
+      value: String(amount),
+    });
+  }
+
+  for (const tier of (Array.isArray(load.ineligibleTiers) ? load.ineligibleTiers : []).slice(0, 2)) {
+    const name = String(tier?.tierName || tier?.tierId || '').trim().slice(0, 40);
+    const message = String(tier?.reasonMessage || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    const code = String(tier?.reasonCode || '').trim().slice(0, 40);
+    const reason = message || code;
+    if (!name || !reason) continue;
+    facts.push({
+      label: `档位「${name}」不可用`,
+      labelEn: `${name} tier unavailable`,
+      value: reason,
+      sub: message ? code : '',
+      subEn: message ? code : '',
+    });
+  }
+  return facts;
+}
+
 export const geminiAdapter = {
   id: 'gemini',
   name: 'Gemini (Google)',
@@ -1899,9 +2145,11 @@ export const geminiAdapter = {
     // an empty body is rejected with 400. loadCodeAssist also names the account tier.
     let projectId = source.projectId || '';
     let tierLabel = source.tierLabel || '';
+    // Kept for the credits and blocked tiers it reports next to the project id.
+    let load = null;
     if (!projectId || !tierLabel) {
       try {
-        const load = await fetchJson(source.baseUrl ? endpoint.replace(/[^/:]*$/, 'loadCodeAssist') : 'https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist', {
+        load = await fetchJson(source.baseUrl ? endpoint.replace(/[^/:]*$/, 'loadCodeAssist') : 'https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist', {
           method: 'POST',
           headers: apiHeaders,
           body: { metadata: { ideType: 'IDE_UNSPECIFIED', platform: 'PLATFORM_UNSPECIFIED', pluginType: 'GEMINI' } },
@@ -1949,6 +2197,7 @@ export const geminiAdapter = {
       source: source.source,
       plan: { productName: 'Gemini Code Assist', tier: tierLabel.toLowerCase(), tierLabel, version: '', level: tierLabel.toLowerCase(), validEnd: '', renewAt: '' },
       windows,
+      facts: geminiCodeAssistFacts(load),
       coverage: 'Gemini 各模型的 Code Assist 额度桶（按模型分别计算）',
       coverageEn: 'Gemini Code Assist quota buckets, one per model',
       note: '每个窗口对应一个模型的剩余额度与重置时间，数据来自 Gemini Code Assist 额度接口。单击胶囊立即刷新。',
@@ -2125,6 +2374,96 @@ export { antigravityAdapter };
 /* ============================================================================
  * 12. OpenRouter (https://openrouter.ai/api/v1/credits + /api/v1/key)
  * ========================================================================== */
+const OPENROUTER_BUDGET_SCOPES = Object.freeze({
+  workspace_default_member: ['工作区默认预算（成员合计）', 'Workspace default budget (members)'],
+  workspace_default_key: ['工作区默认预算（本 Key）', 'Workspace default budget (this key)'],
+  member: ['成员预算', 'Member budget'],
+  api_key: ['Key 护栏预算', 'Key guardrail budget'],
+  workspace: ['工作区预算', 'Workspace budget'],
+});
+
+/**
+ * What `/key` and `/credits` report beyond the key's own limit, which is already
+ * the `keyLimit` window: the other budget layers, BYOK spend, the key's expiry and
+ * credit-pool grants. A value the service omits leaves its line out.
+ */
+function openrouterFacts(key, creditData, now) {
+  const facts = [];
+  const usd = (n) => `$${round2(n).toFixed(2)}`;
+
+  // `budgets` lists every layer; `effective_budget` is the one that blocks first
+  // and stands in when a key reports no layers.
+  const layers = Array.isArray(key?.budgets) && key.budgets.some((b) => b && typeof b === 'object')
+    ? key.budgets
+    : [key?.effective_budget];
+  for (const budget of layers) {
+    // The `key_limit` layer restates the key's own limit, which the keyLimit window already shows.
+    if (!budget || typeof budget !== 'object' || budget.scope === 'key_limit') continue;
+    const limit = toNumber(budget.limit_usd);
+    if (limit === null) continue;
+    const spent = toNumber(budget.spend_usd);
+    const remaining = toNumber(budget.remaining_usd);
+    const interval = String(budget.reset_interval || '').toLowerCase();
+    const [label, labelEn] = OPENROUTER_BUDGET_SCOPES[String(budget.scope || '')] || ['预算', 'Budget'];
+    const resetsAt = normalizeResetMs(budget.resets_at);
+    const reset = typeof resetsAt === 'number' ? localStamp(resetsAt) : '';
+    // A layer without any interval is a lifetime budget.
+    const intervalZh = { daily: '每日', weekly: '每周', monthly: '每月' }[interval] || '';
+    const intervalEn = { daily: 'daily', weekly: 'weekly', monthly: 'monthly' }[interval] || '';
+    const resetZh = reset ? `${intervalZh}重置 ${reset}` : (interval ? '' : '不重置');
+    const resetEn = reset ? `${intervalEn} reset ${reset}`.trim() : (interval ? '' : 'never resets');
+    facts.push({
+      label,
+      labelEn,
+      value: spent !== null ? `已用 ${usd(spent)} / ${usd(limit)}` : `上限 ${usd(limit)}`,
+      valueEn: spent !== null ? `${usd(spent)} used of ${usd(limit)}` : `limit ${usd(limit)}`,
+      sub: [remaining !== null ? `剩余 ${usd(remaining)}` : '', resetZh].filter(Boolean).join(' · '),
+      subEn: [remaining !== null ? `${usd(remaining)} left` : '', resetEn].filter(Boolean).join(' · '),
+      // Zero or negative remaining is the state enforcement rejects requests in.
+      ...(remaining !== null && remaining <= 0 ? { tone: 'high' } : {}),
+    });
+  }
+
+  const byok = toNumber(key?.byok_usage);
+  if (byok !== null && byok !== 0) {
+    const spans = [
+      [toNumber(key?.byok_usage_daily), '今日', 'today'],
+      [toNumber(key?.byok_usage_weekly), '本周', 'this week'],
+      [toNumber(key?.byok_usage_monthly), '本月', 'this month'],
+    ].filter(([n]) => n !== null && n !== 0);
+    const counted = typeof key?.include_byok_in_limit === 'boolean'
+      ? (key.include_byok_in_limit ? ['计入 Key 限额', 'counts toward the key limit'] : ['不计入 Key 限额', 'outside the key limit'])
+      : null;
+    facts.push({
+      label: 'BYOK 累计用量',
+      labelEn: 'BYOK usage',
+      value: usd(byok),
+      sub: [...spans.map(([n, zh]) => `${zh} ${usd(n)}`), counted?.[0]].filter(Boolean).join(' · '),
+      subEn: [...spans.map(([n, , en]) => `${en} ${usd(n)}`), counted?.[1]].filter(Boolean).join(' · '),
+    });
+  }
+
+  const expiry = keyExpiryFact(key?.expires_at, now);
+  if (expiry) facts.push(expiry);
+
+  const grantTotal = toNumber(creditData?.grant_credits);
+  const grantUsed = toNumber(creditData?.grant_usage);
+  if (grantTotal !== null || grantUsed !== null) {
+    const total = grantTotal !== null ? usd(grantTotal) : null;
+    const used = grantUsed !== null ? usd(grantUsed) : null;
+    const left = grantTotal !== null && grantUsed !== null ? usd(Math.max(0, grantTotal - grantUsed)) : null;
+    facts.push({
+      label: '授予额度',
+      labelEn: 'Credit grants',
+      value: used && total ? `已用 ${used} / ${total}` : (used ? `已用 ${used}` : `共 ${total}`),
+      valueEn: used && total ? `${used} used of ${total}` : (used ? `${used} used` : `${total} in grants`),
+      sub: left ? `剩余 ${left}` : '',
+      subEn: left ? `${left} left` : '',
+    });
+  }
+  return facts;
+}
+
 export const openrouterAdapter = {
   id: 'openrouter',
   name: 'OpenRouter',
@@ -2213,10 +2552,12 @@ export const openrouterAdapter = {
     }
 
     let balance = null;
+    let creditData = null;
     if (key?.is_management_key === true || key?.is_provisioning_key === true) {
       try {
         const credits = await fetchJson(`${source.baseUrl}/credits`, { headers, signal, fetchImpl });
         const d = credits?.data && typeof credits.data === 'object' ? credits.data : credits;
+        creditData = d;
         const total = toNumber(d?.total_credits);
         const used = toNumber(d?.total_usage);
         if (total !== null && used !== null) {
@@ -2263,6 +2604,7 @@ export const openrouterAdapter = {
       source: source.source,
       balance,
       windows,
+      facts: openrouterFacts(key, creditData, now),
       coverage: balance?.parts?.[0]?.label === '总额' ? 'OpenRouter 账户点数' : 'OpenRouter API Key 额度',
       coverageEn: balance?.parts?.[0]?.label === '总额' ? 'OpenRouter account credits' : 'OpenRouter API key allowance',
       note: balance?.parts?.[0]?.label === '总额'
@@ -2511,12 +2853,15 @@ export const opencodeAdapter = {
     }
 
     if (!windows.length) throw quotaError('parse_error', 'OpenCode Go returned no quota windows');
+    // The usage meters never name the key; the console's credential view says when it lapses.
+    const me = await optionalJson('https://opencode.ai/console/api/v2/me', { headers, signal, fetchImpl });
     return buildStatusSnapshot(this, {
       status: 'ok',
       kind: 'plan',
       source: source.source,
       plan: { productName: 'OpenCode Go', version: '', level: '', validEnd: '', renewAt: '' },
       windows,
+      facts: [keyExpiryFact(me?.credential?.expires_at, now)].filter(Boolean),
       coverage: 'OpenCode Go 订阅池（5 小时窗为月额度的滚动部分，周一 00:00 UTC 重置周额度）',
       coverageEn: 'OpenCode Go subscription pool (rolling 5h window is part of the monthly allowance; weekly resets Monday 00:00 UTC)',
       note: '数据来自 OpenCode Go 官方用量接口 /inference/go/v1/usage。单击胶囊立即刷新。',
@@ -2529,6 +2874,25 @@ export const opencodeAdapter = {
 /* ============================================================================
  * 15. StepFun Step Plan (https://api.stepfun.com/step_plan/v1/usage)
  * ========================================================================== */
+/**
+ * Whether the plan may be called right now. The plan name and its expiry are
+ * already in the plan header; only this is not.
+ */
+function stepfunAllowedFact(quota) {
+  if (typeof quota?.allowed !== 'boolean') return null;
+  if (quota.allowed) return { label: '当前可调用', labelEn: 'Can call now', value: '是', valueEn: 'yes' };
+  const reason = String(quota.reason || '').trim().slice(0, 120);
+  return {
+    label: '当前可调用',
+    labelEn: 'Can call now',
+    value: '否',
+    valueEn: 'no',
+    sub: reason,
+    subEn: reason,
+    tone: 'high',
+  };
+}
+
 export const stepfunAdapter = {
   id: 'stepfun',
   name: 'StepFun (阶跃星辰)',
@@ -2636,6 +3000,7 @@ export const stepfunAdapter = {
         source: source.source,
         plan: { productName: body?.plan?.name || 'StepFun Step Plan', tier: 'plan', tierLabel: 'Plan', version: '', level: 'plan', validEnd, renewAt: '' },
         windows,
+        facts: [stepfunAllowedFact(quota)].filter(Boolean),
         coverage: 'StepFun Step Plan 全部模型',
         coverageEn: 'All StepFun Step Plan models',
         note: '数据来自 StepFun /step_plan/v1/usage（1 元 = 1,000,000 Credit）。单击胶囊立即刷新。',
@@ -2698,6 +3063,68 @@ export const stepfunAdapter = {
 /* ============================================================================
  * 16. Ollama Cloud (https://ollama.com/api/balance)
  * ========================================================================== */
+/**
+ * Spend of the last 30 and 7 days and the costliest models, from the one usage
+ * call that stays within the endpoint's ten requests a minute. It is optional:
+ * the balance view must not depend on it.
+ */
+async function ollamaUsageFacts(runtime, source, signal, now) {
+  const body = await optionalJson(`${source.baseUrl}/api/usage?range=30d&group_by=model`, {
+    headers: { authorization: `Bearer ${source.token}` },
+    signal,
+    fetchImpl: runtime.fetchImpl,
+  });
+  if (!body || typeof body !== 'object') return [];
+  // Cloud requests cost fractions of a cent, so two decimals would round them away.
+  const usd = (n) => `$${Number(n).toFixed(4)}`;
+  const count = (n, en) => (n === null ? '' : (en ? `${n} requests` : `${n} 次请求`));
+  const fact = (label, labelEn, spend, requests) => (spend === null && requests === null
+    ? null
+    : {
+        label,
+        labelEn,
+        value: spend !== null ? usd(spend) : count(requests),
+        valueEn: spend !== null ? usd(spend) : count(requests, true),
+        sub: spend !== null ? count(requests) : '',
+        subEn: spend !== null ? count(requests, true) : '',
+      });
+
+  const totals = body.totals && typeof body.totals === 'object' ? body.totals : {};
+  const facts = [fact('近 30 天花费', 'Last 30 days', toNumber(totals.usage_usd), toNumber(totals.request_count))];
+
+  // `30d` lists whole UTC days and then the day so far. The last 7 days are the
+  // seven whole days before today plus today, the same span the `7d` range covers.
+  const until = Date.parse(String(body.until || '')) || now;
+  const today = Date.UTC(new Date(until).getUTCFullYear(), new Date(until).getUTCMonth(), new Date(until).getUTCDate());
+  let spend7 = null;
+  let requests7 = null;
+  for (const bucket of Array.isArray(body.buckets) ? body.buckets : []) {
+    const start = Date.parse(String(bucket?.from || ''));
+    if (!(start >= today - 7 * 86_400_000 && start < until)) continue;
+    const spend = toNumber(bucket?.usage_usd);
+    const requests = toNumber(bucket?.request_count);
+    if (spend !== null) spend7 = (spend7 ?? 0) + spend;
+    if (requests !== null) requests7 = (requests7 ?? 0) + requests;
+  }
+  facts.push(fact('近 7 天花费', 'Last 7 days', spend7, requests7));
+
+  // `groups` comes ranked by the service, by cost or by requests for legacy plans.
+  for (const [index, group] of (Array.isArray(totals.groups) ? totals.groups : []).slice(0, 3).entries()) {
+    const model = String(group?.model || '').trim().slice(0, 40);
+    const spend = toNumber(group?.usage_usd);
+    const requests = toNumber(group?.request_count);
+    if (!model || (spend === null && requests === null)) continue;
+    facts.push({
+      label: `花费 Top ${index + 1}`,
+      labelEn: `Top ${index + 1} model`,
+      value: model,
+      sub: [spend !== null ? usd(spend) : '', count(requests)].filter(Boolean).join(' · '),
+      subEn: [spend !== null ? usd(spend) : '', count(requests, true)].filter(Boolean).join(' · '),
+    });
+  }
+  return facts.filter(Boolean);
+}
+
 export const ollamaCloudAdapter = {
   id: 'ollama',
   name: 'Ollama Cloud',
@@ -2797,6 +3224,7 @@ export const ollamaCloudAdapter = {
         plan: { productName: 'Ollama Cloud', version: '', level: '', validEnd: '', renewAt: '' },
         windows,
         balance: purchasedBalance,
+        facts: await ollamaUsageFacts(runtime, source, signal, now),
         coverage: 'Ollama Cloud 全部模型',
         coverageEn: 'All Ollama Cloud models',
         note: '数据来自 Ollama Cloud /api/balance。单击胶囊立即刷新。',
@@ -2812,6 +3240,7 @@ export const ollamaCloudAdapter = {
         kind: 'balance',
         source: source.source,
         balance: { amount: round2(bought), currency: 'USD' },
+        facts: await ollamaUsageFacts(runtime, source, signal, now),
         coverage: 'Ollama Cloud 充值余额',
         coverageEn: 'Ollama Cloud purchased balance',
         fetchedAt: now,

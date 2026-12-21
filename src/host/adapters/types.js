@@ -635,9 +635,14 @@ export function buildStatusSnapshot(adapter, {
   plan = null,
   windows = [],
   balance = null,
+  // Details worth a line each in the card, e.g. a budget's reset time or a key's expiry:
+  // [{ label, labelEn, value, valueEn?, sub?, subEn?, tone?: 'low' | 'mid' | 'high' }]
+  facts = [],
   tools = null,
   resetCards = null,
   telemetry = null,
+  // Set by the registry for adapters with published peak-hour rules (see peak-hours.js).
+  peak = null,
   fetchedAt = Date.now(),
 } = {}) {
   return {
@@ -653,9 +658,11 @@ export function buildStatusSnapshot(adapter, {
     plan,
     windows: Array.isArray(windows) ? windows.filter(Boolean) : [],
     balance,
+    facts: Array.isArray(facts) ? facts.filter(Boolean).slice(0, 12) : [],
     tools,
     resetCards,
     telemetry,
+    peak,
     coverage,
     coverageEn: coverageEn || coverage,
     note,

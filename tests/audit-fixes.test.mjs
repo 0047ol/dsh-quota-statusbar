@@ -16,7 +16,7 @@ import { scrubText } from '../src/host/issue-report.js';
 import { SessionAnalyticsService } from '../src/host/analytics.js';
 import { apply as applyHost } from '../index.js';
 import { fetchJson, quotaError, siteBaseOf } from '../src/host/adapters/types.js';
-import { explainNewApiRejection, newApiAdapter, newApiQuotaUnits } from '../src/host/adapters/newapi.js';
+import { explainNewApiRejection, newApiAdapter, newApiDisplayLabel, newApiQuotaUnits } from '../src/host/adapters/newapi.js';
 
 async function makeTempDir(prefix) {
   return fs.mkdtemp(path.join(os.tmpdir(), prefix));
@@ -887,9 +887,10 @@ test('NewAPI adapter reads the account balance with a personal access token', as
     env: { NEWAPI_ACCESS_TOKEN: 'pat-example' },
     fetchImpl: async (url, init) => {
       calls.push({ url: String(url), headers: init.headers });
-      return String(url).endsWith('/api/user/self')
-        ? apiRes({ success: true, message: '', data: { id: 12, username: 'alice', display_name: 'Alice', group: 'vip', quota: 6_170_000, used_quota: 2_500_000, request_count: 4321 } })
-        : apiRes({ success: true, data: { quota_per_unit: 500_000 } });
+      const u = String(url);
+      if (u.endsWith('/api/user/self')) return apiRes({ success: true, message: '', data: { id: 12, username: 'alice', display_name: 'Alice', group: 'vip', quota: 6_170_000, used_quota: 2_500_000, request_count: 4321 } });
+      if (u.includes('/api/log/self/stat')) return apiRes({ success: true, data: { quota: 1_230_000, rpm: 3, tpm: 1200 } });
+      return apiRes({ success: true, data: { quota_per_unit: 500_000, system_name: 'New API' } });
     },
     getDshProviderProfile: () => ({ provider: 'my-relay', baseURL: 'https://other.example/v1' }),
   };
@@ -902,12 +903,17 @@ test('NewAPI adapter reads the account balance with a personal access token', as
   assert.equal(self.url, 'https://relay.example/api/user/self');
   assert.equal(self.headers.authorization, 'Bearer pat-example');
   assert.equal(self.headers['new-api-user'], '12');
+  const stat = calls.find((c) => c.url.includes('/api/log/self/stat'));
+  const midnightSec = Math.floor(new Date(snap.fetchedAt).setHours(0, 0, 0, 0) / 1000);
+  assert.equal(stat.url, `https://relay.example/api/log/self/stat?start_timestamp=${midnightSec}&end_timestamp=${Math.floor(snap.fetchedAt / 1000)}`, "today's spending is asked from this machine's midnight, as the site's own dashboard does");
+  assert.equal(stat.headers.authorization, 'Bearer pat-example');
+  assert.equal(stat.headers['new-api-user'], '12');
   assert.equal(snap.status, 'ok');
   assert.equal(snap.kind, 'balance');
   assert.equal(snap.adapterName, 'NewAPI');
   assert.deepEqual(snap.balance, { amount: 12.34, currency: 'USD', parts: [] });
-  for (const part of ['Alice', '分组 vip', '已用 $5.00', '请求 4321 次']) assert.ok(snap.coverage.includes(part), `coverage mentions ${part}`);
-  for (const part of ['Alice', 'group vip', 'used $5.00', '4321 requests']) assert.ok(snap.coverageEn.includes(part), `English coverage mentions ${part}`);
+  for (const part of ['Alice', '分组 vip', '今日已用 $2.46', '累计已用 $5.00', '请求 4321 次']) assert.ok(snap.coverage.includes(part), `coverage mentions ${part}`);
+  for (const part of ['Alice', 'group vip', 'today $2.46', 'used in total $5.00', '4321 requests in total']) assert.ok(snap.coverageEn.includes(part), `English coverage mentions ${part}`);
 });
 
 test('NewAPI adapter falls back to the site serving the selected model and sends no user id header when none is set', async () => {
@@ -918,9 +924,9 @@ test('NewAPI adapter falls back to the site serving the selected model and sends
     getDshProviderProfile: (id) => (id === 'my-relay' ? { provider: 'my-relay', baseURL: 'https://relay.example/v1/' } : null),
     fetchImpl: async (url, init) => {
       calls.push({ url: String(url), headers: init.headers });
-      return String(url).endsWith('/api/status')
-        ? apiRes({ message: 'boom' }, 500) // the public status endpoint is optional
-        : apiRes({ success: true, data: { username: 'bob', quota: 250_000 } });
+      const u = String(url);
+      if (u.endsWith('/api/user/self')) return apiRes({ success: true, data: { username: 'bob', quota: 250_000 } });
+      return apiRes({ message: 'boom' }, 500); // the status and the usage endpoints are optional
     },
   };
   const source = await newApiAdapter.resolveSource(runtime, { matchCtx: { providerId: 'my-relay' } });
@@ -930,6 +936,128 @@ test('NewAPI adapter falls back to the site serving the selected model and sends
   assert.equal('new-api-user' in calls[0].headers, false);
   assert.deepEqual(snap.balance, { amount: 0.5, currency: 'USD', parts: [] });
   assert.equal(snap.coverage, 'NewAPI 账户余额 · bob', 'nothing is invented about used quota or requests the site did not send');
+});
+
+test("NewAPI adapter shows today's spending and the site's own name, and gets by without either", async () => {
+  const run = async ({ stat, status, extra }) => {
+    const runtime = {
+      settings: { providerOverrides: { newapi: { baseUrl: 'https://relay.example', extra } } },
+      env: { NEWAPI_ACCESS_TOKEN: 'pat' },
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.endsWith('/api/user/self')) return apiRes({ success: true, data: { username: 'alice', quota: 1_000_000 } });
+        if (u.includes('/api/log/self/stat')) return stat;
+        return status;
+      },
+    };
+    return newApiAdapter.fetch(runtime, await newApiAdapter.resolveSource(runtime, { matchCtx: {} }), {});
+  };
+  const statusNamed = apiRes({ success: true, data: { system_name: '  Aliang   中转站 ' } });
+  const statusDefault = apiRes({ success: true, data: { system_name: 'New API' } });
+  const statOk = apiRes({ success: true, data: { quota: 250_000, rpm: 2, tpm: 900 } });
+
+  let snap = await run({ stat: statOk, status: statusNamed, extra: {} });
+  assert.equal(snap.adapterName, 'Aliang 中转站', "the chip calls the account by the site's own name");
+  assert.equal(snap.shortName, 'Aliang 中转站');
+  assert.equal(snap.coverage, 'Aliang 中转站 账户余额 · alice · 今日已用 $0.50');
+  assert.equal(snap.coverageEn, 'Aliang 中转站 account balance · alice · today $0.50');
+
+  snap = await run({ stat: statOk, status: statusNamed, extra: { displayName: '我的小站' } });
+  assert.equal(snap.adapterName, 'Aliang 中转站', 'a typed name is the registry\'s job, applied on top of what the adapter reports');
+
+  snap = await run({ stat: apiRes({ message: 'not found' }, 404), status: statusDefault, extra: {} });
+  assert.equal(snap.adapterName, 'NewAPI', '"New API" is the field\'s default, not a name of its own');
+  assert.equal(snap.coverage, 'NewAPI 账户余额 · alice', 'a site without the usage endpoint still shows the balance');
+  assert.doesNotMatch(snap.note, /usage:read/);
+
+  // Current builds scope newer tokens per route: without usage:read the figure is left out, with a hint.
+  snap = await run({ stat: apiRes({ success: false, message: 'The access token lacks the required permission: usage:read' }, 403), status: statusDefault, extra: {} });
+  assert.equal(snap.status, 'ok', 'the refusal never fails the balance');
+  assert.doesNotMatch(snap.coverage, /今日已用/);
+  assert.match(snap.note, /usage:read/);
+  assert.match(snap.noteEn, /usage:read/);
+
+  assert.equal(newApiDisplayLabel({ system_name: 'New API' }, ''), '');
+  assert.equal(newApiDisplayLabel(null, '  '), '');
+  assert.equal(newApiDisplayLabel({ system_name: 'Site' }), 'Site');
+});
+
+test('NewAPI adapter lists the rebate, group ratio, most-used tokens and a subscription as detail lines', async () => {
+  const calls = [];
+  const runtime = {
+    settings: { providerOverrides: { newapi: { baseUrl: 'https://relay.example', extra: { userId: '12' } } } },
+    env: { NEWAPI_ACCESS_TOKEN: 'pat' },
+    fetchImpl: async (url) => {
+      const u = String(url);
+      calls.push(u);
+      if (u.endsWith('/api/user/self')) return apiRes({ success: true, data: { username: 'alice', group: 'vip', quota: 6_170_000, aff_quota: 250_000, aff_count: 3 } });
+      if (u.includes('/api/status')) return apiRes({ success: true, data: { quota_per_unit: 500_000 } });
+      if (u.includes('/api/log/self/stat')) return apiRes({ success: true, data: { quota: 0 } });
+      if (u.endsWith('/api/user/self/groups')) return apiRes({ success: true, data: { default: { ratio: 1, desc: 'default' }, vip: { ratio: 0.5, desc: 'VIP 半价' } } });
+      if (u.includes('/api/token/')) {
+        return apiRes({ success: true, data: { page: 1, page_size: 20, total: 3, items: [
+          { name: 'main', status: 1, remain_quota: 1_000_000, used_quota: 500_000, unlimited_quota: false, expired_time: -1 },
+          { name: 'disabled-one', status: 2, remain_quota: 9_000_000, used_quota: 4_000_000, unlimited_quota: false, expired_time: -1 },
+          { name: 'limitless', status: 1, remain_quota: 0, used_quota: 2_000_000, unlimited_quota: true, expired_time: 1893456000 },
+        ] } });
+      }
+      if (u.endsWith('/api/subscription/self')) {
+        return apiRes({ success: true, billing_preference: 'subscription', subscriptions: [{ subscription: { amount_total: 5_000_000, amount_used: 1_250_000, next_reset_time: 1893456000, end_time: 1904016000, status: 'active' } }] });
+      }
+      return apiRes({ message: 'nope' }, 500);
+    },
+  };
+  const snap = await newApiAdapter.fetch(runtime, await newApiAdapter.resolveSource(runtime, { matchCtx: {} }), {});
+  assert.equal(snap.status, 'ok');
+  assert.deepEqual(snap.facts.map((f) => f.label), ['邀请返利', '分组倍率', '令牌「limitless」', '令牌「main」', '订阅额度'], 'enabled tokens, most used first; disabled ones skipped');
+  assert.equal(snap.facts[0].value, '$0.50');
+  assert.equal(snap.facts[0].sub, '已邀请 3 人');
+  assert.equal(snap.facts[0].subEn, '3 invited');
+  assert.equal(snap.facts[1].value, '0.5×');
+  assert.equal(snap.facts[1].valueEn, '0.5x');
+  assert.equal(snap.facts[1].sub, 'VIP 半价');
+  assert.equal(snap.facts[2].value, '无限额度');
+  assert.equal(snap.facts[2].valueEn, 'unlimited');
+  assert.match(snap.facts[2].sub, /^已用 \$4\.00 · \d{4}-\d{2}-\d{2} \d{2}:\d{2} 到期$/);
+  assert.match(snap.facts[2].subEn, /^\$4\.00 used · expires \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+  assert.equal(snap.facts[3].value, '$2.00');
+  assert.equal(snap.facts[3].sub, '已用 $1.00', 'a token without an expiry date gets no expiry text');
+  assert.equal(snap.facts[4].value, '已用 $2.50 / $10.00');
+  assert.equal(snap.facts[4].valueEn, '$2.50 used of $10.00');
+  assert.match(snap.facts[4].sub, /^下次重置 \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+  for (const path of ['/api/user/self/groups', '/api/token/?p=1&page_size=20', '/api/subscription/self']) assert.ok(calls.some((u) => u.endsWith(path)), `asks ${path}`);
+
+  // A site (or token) without those endpoints still shows the balance, and invents nothing.
+  const bare = { ...runtime, fetchImpl: async (url) => (String(url).endsWith('/api/user/self') ? apiRes({ success: true, data: { username: 'bob', quota: 100 } }) : apiRes({ message: 'nope' }, 404)) };
+  const plain = await newApiAdapter.fetch(bare, await newApiAdapter.resolveSource(bare, { matchCtx: {} }), {});
+  assert.equal(plain.status, 'ok');
+  assert.deepEqual(plain.facts, []);
+});
+
+test("A name typed under an adapter's extra settings renames every snapshot of that adapter", async () => {
+  const dir = await makeTempDir('dqs-display-name-');
+  try {
+    const store = new SettingsStore({ filePath: path.join(dir, 'settings.json') });
+    await store.update({ providerOverrides: { 'named-ok': { extra: { displayName: '  我的   名称  ' } }, 'named-broken': { extra: { displayName: '坏掉的' } } } });
+    const reg = new QuotaRegistryService({ settingsStore: store, env: {} });
+    const own = (id, name, shortName) => ({ adapterId: id, adapterName: name, shortName, status: 'ok', windows: [], fetchedAt: Date.now() });
+    reg.registerAdapter({ id: 'named-ok', name: 'Named Ok', shortName: 'NO', match: ({ providerId }) => (providerId === 'ok-prov' ? 100 : 0), fetch: async () => own('named-ok', 'Named Ok', 'NO') });
+    reg.registerAdapter({ id: 'named-broken', name: 'Named Broken', shortName: 'NB', match: ({ providerId }) => (providerId === 'broken-prov' ? 100 : 0), fetch: async () => { throw quotaError('network_error', 'boom'); } });
+    reg.registerAdapter({ id: 'plain', name: 'Plain', shortName: 'PL', match: ({ providerId }) => (providerId === 'plain-prov' ? 100 : 0), fetch: async () => own('plain', 'Plain', 'PL') });
+
+    const ok = await reg.getQuota({ provider: 'ok-prov', reason: 'manual' });
+    assert.equal(ok.snapshot.adapterName, '我的 名称');
+    assert.equal(ok.snapshot.shortName, '我的 名称');
+    const again = await reg.getQuota({ provider: 'ok-prov' }); // served from cache
+    assert.equal(again.snapshot.shortName, '我的 名称');
+    const broken = await reg.getQuota({ provider: 'broken-prov', reason: 'manual' });
+    assert.equal(broken.snapshot.status, 'network_error');
+    assert.equal(broken.snapshot.adapterName, '坏掉的', 'an error state carries the name too');
+    const plain = await reg.getQuota({ provider: 'plain-prov', reason: 'manual' });
+    assert.equal(plain.snapshot.adapterName, 'Plain', 'an adapter without a typed name keeps its own');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
 });
 
 test('NewAPI adapter reports what is missing instead of failing', async () => {
@@ -1019,7 +1147,7 @@ test('A provider served by the site registered for the NewAPI adapter is routed 
     assert.notEqual(miss.matchReason, 'configured-host-match');
     assert.notEqual(miss.adapter?.id, 'newapi');
     const listed = (await reg.listAdapters()).adapters.find((a) => a.id === 'newapi');
-    assert.equal(listed.extraHint, '{"userId": 12}');
+    assert.equal(listed.extraHint, '{"userId": 12}', 'the alias has its own field, so the JSON example names the other keys only');
     // By provider name it needs no registered site at all.
     const named = new QuotaRegistryService({ settingsStore: new SettingsStore({ filePath: path.join(dir, 'b.json') }), env: {}, getDshProviderProfile: () => null });
     assert.equal(named.resolveAdapter({ provider: 'newapi-main', model: 'x' }).adapter.id, 'newapi');
@@ -1029,8 +1157,8 @@ test('A provider served by the site registered for the NewAPI adapter is routed 
 });
 
 test("normalizeSettings keeps userId in a provider override's extra and drops unknown keys", () => {
-  const s = normalizeSettings({ providerOverrides: { newapi: { baseUrl: 'https://relay.example', extra: { userId: '12', notAllowed: 'x' } } } });
-  assert.deepEqual(s.providerOverrides.newapi.extra, { userId: '12' });
+  const s = normalizeSettings({ providerOverrides: { newapi: { baseUrl: 'https://relay.example', extra: { userId: '12', displayName: '我的站点', notAllowed: 'x' } } } });
+  assert.deepEqual(s.providerOverrides.newapi.extra, { userId: '12', displayName: '我的站点' });
 });
 
 test("The provider drawer has a field for an adapter's extra parameters, checked against the host's list", async () => {
@@ -1040,6 +1168,209 @@ test("The provider drawer has a field for an adapter's extra parameters, checked
   }
   assert.match(client, /t\('prov\.extraLabel'\)/, 'the drawer renders the field');
   assert.match(client, /placeholder: a\.extraHint \|\| t\('prov\.extraPlaceholder'\)/, 'the example comes from the adapter');
-  assert.match(client, /extraKeys\.includes\(k\)/, 'keys are checked against the list the host sent');
+  assert.match(client, /adapterLabel\(a\)\}\$\{a\.hasCredential/, 'the follow-model dropdown lists adapters by their typed name');
+  assert.match(client, /h\('option', \{ key: a\.id, value: a\.id \}, adapterLabel\(a\)\)/, 'so does the pinned-adapter dropdown');
+  assert.match(client, /jsonKeys\.includes\(k\)/, 'keys are checked against the list the host sent');
   assert.match(client, /extraKeys: Array\.isArray\(res\.extraKeys\) && res\.extraKeys\.length \? res\.extraKeys : prev\.extraKeys/, 'the list is read with the settings');
+});
+
+test('The alias field starts out as the adapter own name and stores nothing until it is changed', async () => {
+  const client = await fs.readFile(new URL('../client.js', import.meta.url), 'utf8');
+  for (const key of ['prov.aliasLabel', 'prov.aliasHint', 'prov.aliasHintNewapi']) {
+    assert.equal((client.match(new RegExp(`'${key.replaceAll('.', '\\.')}':`, 'g')) || []).length, 2, `${key} exists in both dictionaries`);
+  }
+  assert.match(client, /h\('label', \{ className: 'dqs-field-label' \}, t\('prov\.aliasLabel'\)\)/, 'the drawer renders the alias field');
+  // The default value shown in the field is the adapter's own name (a saved alias, when there is one).
+  assert.match(client, /value: aliasDrafts\[a\.id\] \?\? \(a\.override\?\.extra\?\.displayName \?\? a\.name\)/, 'the field is prefilled with the current name');
+  assert.match(client, /\(aliasDrafts\[adapter\.id\] \?\? \(adapter\.override\?\.extra\?\.displayName \?\? adapter\.name\) \?\? ''\)/, 'the saved value is read the same way');
+  // Leaving the default alone stores nothing; only a different name becomes the alias.
+  assert.match(client, /if \(alias && alias !== adapter\.name\) extra\.displayName = alias\.slice\(0, 40\);\s+else delete extra\.displayName;/, 'an unchanged default is not persisted');
+  // The alias is no longer accepted in the JSON parameters, so there is one place to set it.
+  assert.match(client, /const jsonKeys = extraKeys\.filter\(\(k\) => k !== 'displayName'\)/, 'displayName is kept out of the JSON field');
+  assert.match(client, /jsonKeys\.includes\(k\) && \(typeof v === 'string' \|\| typeof v === 'number'\)/, 'and rejected there');
+  // The settings card shows the alias with the original name beside it.
+  assert.match(client, /a\.override\?\.extra\?\.displayName\s+\? h\(Fragment, null,\s+a\.override\.extra\.displayName,\s+h\('span', \{ className: 'dqs-muted', title: a\.name \}, `（\$\{a\.name\}）`\),/, 'an aliased card keeps its original name in view');
+});
+
+test('Codex card lists the spend limit, hold-back reason and extra limit buckets the usage payload carries', async () => {
+  const dir = await makeTempDir('dqs-codex-facts-');
+  try {
+    const store = new SettingsStore({ filePath: path.join(dir, 'settings.json') });
+    await store.update({ localCliAutoDiscovery: false });
+    const run = async (payload) => {
+      const reg = new QuotaRegistryService({ settingsStore: store, env: { CODEX_OAUTH_TOKEN: 'tok' }, fetchImpl: async () => apiRes(payload) });
+      return (await reg.getQuota({ provider: 'openai-codex', model: 'gpt-5-codex', reason: 'manual' })).snapshot;
+    };
+
+    // The shape codex's backend client is tested with (backend-client/src/client.rs).
+    let snap = await run({
+      plan_type: 'plus',
+      rate_limit: {
+        primary_window: { used_percent: 10, limit_window_seconds: 18000, reset_at: 1900000000 },
+        secondary_window: { used_percent: 30, limit_window_seconds: 604800, reset_at: 1900500000 },
+      },
+      additional_rate_limits: [{ limit_name: 'codex_other', metered_feature: 'codex_other', rate_limit: { primary_window: { used_percent: 70, limit_window_seconds: 900, reset_at: 1900000900 }, secondary_window: null } }],
+      credits: { has_credits: true, unlimited: false, balance: '9.99' },
+      spend_control: { reached: false, individual_limit: { unit: 'usd', limit: '25000', used: '8000', remaining: '17000', used_percent: 32, remaining_percent: 68, reset_after_seconds: 3600, reset_at: 1900003600 } },
+      rate_limit_reached_type: { kind: 'workspace_member_credits_depleted' },
+    });
+    assert.deepEqual(snap.windows.map((w) => w.id), ['fiveHour', 'weekly', 'extra_codex_other_p'], 'an extra bucket is a window of its own');
+    assert.equal(snap.windows[2].resetsAt, 1900000900 * 1000);
+    assert.equal(snap.windows[2].shortLabel, 'codex_other 15分', 'named after the bucket, sized by its window');
+    assert.equal(snap.balance.amount, 9.99, 'a credit balance stays the card balance');
+    assert.deepEqual(snap.facts.map((f) => f.label), ['个人消费上限', '额度用尽原因']);
+    assert.equal(snap.facts[0].value, '已用 $8000 / $25000');
+    assert.equal(snap.facts[0].valueEn, '$8000 used of $25000');
+    assert.equal(snap.facts[0].tone, undefined, 'a third used is nothing to colour');
+    assert.match(snap.facts[0].sub, /^剩余 68% · 重置 \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+    assert.match(snap.facts[0].subEn, /^68% left · resets \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+    assert.equal(snap.facts[1].value, '工作区成员的 Credits 已用完');
+    assert.equal(snap.facts[1].valueEn, "The workspace member's credits are depleted");
+    assert.equal(snap.facts[1].tone, 'high');
+
+    snap = await run({ plan_type: 'plus', rate_limit: { primary_window: { used_percent: 10, limit_window_seconds: 18000 } }, spend_control: { reached: false, individual_limit: { unit: 'credit', limit: '100', used: '85', remaining_percent: 15 } } });
+    assert.equal(snap.facts[0].value, '已用 85 credits / 100 credits');
+    assert.equal(snap.facts[0].tone, 'mid', 'a sixth left is worth a warning');
+
+    snap = await run({ plan_type: 'plus', rate_limit: { primary_window: { used_percent: 100, limit_window_seconds: 18000 } }, credits: { has_credits: false }, spend_control: { reached: true, individual_limit: null } });
+    assert.deepEqual(snap.facts.map((f) => f.label), ['消费上限', 'Credits']);
+    assert.equal(snap.facts[0].tone, 'high');
+    assert.equal(snap.facts[1].value, '无');
+
+    snap = await run({ plan_type: 'pro', rate_limit: { primary_window: { used_percent: 5, limit_window_seconds: 604800 } }, credits: { has_credits: true, unlimited: true, balance: null } });
+    assert.deepEqual(snap.facts, [{ label: 'Credits', labelEn: 'Credits', value: '无限', valueEn: 'unlimited' }]);
+
+    snap = await run({ plan_type: 'pro', rate_limit: { primary_window: { used_percent: 5, limit_window_seconds: 604800 } } });
+    assert.deepEqual(snap.facts, [], 'a payload without the extras adds no lines');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Billing add-ons lend their lines to the snapshots of the providers they cover, and never route', async () => {
+  const dir = await makeTempDir('dqs-billing-');
+  try {
+    const store = new SettingsStore({ filePath: path.join(dir, 'settings.json') });
+    await store.update({ localCliAutoDiscovery: false });
+    let calls = 0;
+    let failing = false;
+    let resolvable = true;
+    const reg = new QuotaRegistryService({ settingsStore: store, env: { OPENAI_ADMIN_KEY: 'sk-admin-test' } });
+    const own = (id) => ({ adapterId: id, adapterName: id, status: 'telemetry', windows: [], facts: [], fetchedAt: Date.now() });
+    reg.registerAdapter({ id: 'dsh:openai', name: 'OpenAI', match: ({ providerId }) => (providerId === 'openai' ? 100 : 0), fetch: async () => own('dsh:openai') });
+    reg.registerAdapter({ id: 'plain', name: 'Plain', match: ({ providerId }) => (providerId === 'plain-prov' ? 100 : 0), fetch: async () => own('plain') });
+    reg.registerAdapter({
+      id: 'openai-billing', name: 'OpenAI billing', isBillingAddon: true,
+      families: { include: [/openai/], excludeAdapters: ['codex'] },
+      match: () => 0,
+      resolveSource: async () => (resolvable ? { token: 'k', source: 'env', fingerprint: 'fp1' } : null),
+      fetchFacts: async () => { calls += 1; if (failing) throw new Error('billing API down'); return [{ label: '近 7 天费用', labelEn: 'Cost, 7 days', value: '$1.20', valueEn: '$1.20' }]; },
+      fetch: async () => own('openai-billing'),
+    });
+    // Routing: the provider keeps its own adapter; the add-on is reached only by naming it.
+    assert.equal(reg.resolveAdapter({ provider: 'openai', model: 'gpt-x' }).adapter.id, 'dsh:openai');
+    assert.equal(reg.resolveAdapter({ provider: 'openai', model: 'gpt-x', adapterId: 'openai-billing' }).adapter.id, 'openai-billing');
+
+    const first = (await reg.getQuota({ provider: 'openai', model: 'gpt-x', reason: 'manual' })).snapshot;
+    assert.equal(first.status, 'telemetry', "the provider's own reading is kept");
+    assert.deepEqual(first.facts.map((f) => f.label), ['近 7 天费用'], 'the add-on appends its lines');
+    assert.equal(calls, 1);
+
+    // Billing data changes daily: a quota refresh inside the TTL reuses the add-on's answer.
+    const again = (await reg.getQuota({ provider: 'openai', model: 'gpt-x', reason: 'manual' })).snapshot;
+    assert.equal(again.facts.length, 1);
+    assert.equal(calls, 1, 'the billing API is not called on every quota refresh');
+
+    // A provider outside the family is left alone, at no cost.
+    assert.deepEqual((await reg.getQuota({ provider: 'plain-prov', reason: 'manual' })).snapshot.facts, []);
+    assert.equal(calls, 1);
+
+    // Selected on its own the add-on shows its own snapshot, without lending lines to itself.
+    const standalone = (await reg.getQuota({ provider: 'openai', model: 'gpt-x', adapterId: 'openai-billing', reason: 'manual' })).snapshot;
+    assert.equal(standalone.adapterId, 'openai-billing');
+    assert.deepEqual(standalone.facts, []);
+
+    // A failing add-on takes nothing away from the provider's reading.
+    failing = true;
+    reg.billingFactsCache.clear();
+    const during = (await reg.getQuota({ provider: 'openai', model: 'gpt-x', reason: 'manual' })).snapshot;
+    assert.equal(during.status, 'telemetry');
+    assert.deepEqual(during.facts, []);
+    assert.equal(calls, 2);
+
+    // Without a key there is nothing to lend and nothing is called.
+    resolvable = false;
+    reg.billingFactsCache.clear();
+    assert.deepEqual((await reg.getQuota({ provider: 'openai', model: 'gpt-x', reason: 'manual' })).snapshot.facts, []);
+    assert.equal(calls, 2);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('A configured billing add-on lends its real lines to a provider snapshot, end to end', async () => {
+  const dir = await makeTempDir('dqs-billing-e2e-');
+  try {
+    const store = new SettingsStore({ filePath: path.join(dir, 'settings.json') });
+    await store.update({ localCliAutoDiscovery: false });
+    const seen = [];
+    const reg = new QuotaRegistryService({
+      settingsStore: store,
+      env: { OPENAI_ADMIN_KEY: 'sk-admin-test' },
+      fetchImpl: async (url) => {
+        seen.push(String(url));
+        if (String(url).includes('/v1/organization/costs')) {
+          return apiRes({ object: 'page', data: [{ start_time: 1, end_time: 2, results: [{ amount: { value: 1.5, currency: 'USD' }, line_item: 'gpt-5' }] }], has_more: false });
+        }
+        if (String(url).includes('/v1/organization/usage/completions')) {
+          return apiRes({ object: 'page', data: [{ start_time: 1, end_time: 2, results: [{ input_tokens: 1000, input_cached_tokens: 200, output_tokens: 500, num_model_requests: 20, model: 'gpt-5' }] }], has_more: false });
+        }
+        return apiRes({ error: { message: 'not found' } }, 404); // no spend limit set
+      },
+    });
+    reg.registerAdapter({
+      id: 'dsh:openai', name: 'OpenAI',
+      match: ({ providerId }) => (providerId === 'openai' ? 100 : 0),
+      fetch: async () => ({ adapterId: 'dsh:openai', adapterName: 'OpenAI', status: 'telemetry', windows: [], facts: [], fetchedAt: Date.now() }),
+    });
+
+    const snap = (await reg.getQuota({ provider: 'openai', model: 'gpt-5', reason: 'manual' })).snapshot;
+    assert.equal(snap.status, 'telemetry', "the provider keeps showing its local usage");
+    const labels = snap.facts.map((f) => f.label);
+    assert.ok(labels.includes('近 7 天费用'), `the cost line: ${JSON.stringify(labels)}`);
+    assert.ok(labels.includes('近 7 天 Completions 用量'), `the usage line: ${JSON.stringify(labels)}`);
+    assert.ok(seen.length >= 2 && seen.every((u) => u.startsWith('https://api.openai.com/v1/organization/')), 'the Admin Key is only ever sent to the OpenAI organization API');
+    assert.ok(seen.every((u) => !u.includes('sk-admin-test')), 'the key travels in a header, never in a URL');
+
+    // All six add-ons are listed for the settings page; only the keyed one is ready.
+    const addons = (await reg.listAdapters()).adapters.filter((a) => a.billingAddon);
+    assert.deepEqual(addons.map((a) => a.id).sort(), ['anthropic-billing', 'copilot-billing', 'kimi-billing', 'minimax-billing', 'openai-billing', 'xai-billing']);
+    assert.deepEqual(addons.filter((a) => a.hasCredential).map((a) => a.id), ['openai-billing']);
+    for (const addon of addons) assert.equal(typeof reg.getAdapterById(addon.id).fetchFacts, 'function');
+
+    // Named on its own, the add-on shows just its lines.
+    const own = (await reg.getQuota({ provider: 'openai', model: 'gpt-5', adapterId: 'openai-billing', reason: 'manual' })).snapshot;
+    assert.equal(own.adapterId, 'openai-billing');
+    assert.ok(own.facts.length >= 2 && own.windows.length === 0);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('The quota card renders detail lines and the peak-hour line the host attaches to a snapshot', async () => {
+  const client = await fs.readFile(new URL('../client.js', import.meta.url), 'utf8');
+  assert.match(client, /Array\.isArray\(snapshot\.facts\) && snapshot\.facts\.length > 0\s+\? h\('div', \{ className: 'dqs-pop-grid dqs-pop-facts' \}/, 'facts become label/value rows of the card');
+  // A billing add-on lends its lines to a local-usage snapshot as well: those must render too.
+  assert.match(client, /\(snapshot\?\.status === 'ok' \|\| snapshot\?\.status === 'telemetry'\) && Array\.isArray\(snapshot\.facts\)/, 'a telemetry snapshot shows its detail lines');
+  assert.match(client, /zhFlag \? f\.label : \(f\.labelEn \|\| f\.label\)/, 'each line is bilingual');
+  assert.match(client, /f\.tone \? `dqs-tier-\$\{f\.tone\} ` : ''/, 'a line may be coloured');
+  assert.match(client, /snapshot\?\.peak\s+\? h\('div', \{\s+className: `dqs-peak-banner\$\{snapshot\.peak\.active \? ' dqs-peak-on' : ''\}`/, 'the peak-hour line is highlighted only while it is peak');
+  assert.match(client, /zhFlag \? snapshot\.peak\.text : snapshot\.peak\.textEn/, 'the peak line is bilingual');
+  for (const key of ['pop.peakActive', 'pop.peakIdle']) {
+    assert.equal((client.match(new RegExp(`'${key}':`, 'g')) || []).length, 2, `${key} exists in both dictionaries`);
+  }
+  assert.match(client, /\.dqs-pop-facts \.dqs-pop-val\{font-size:12px\}/, 'detail rows are styled');
+  assert.match(client, /\.dqs-peak-on \.dqs-peak-pill\{color:var\(--dsw-alias-state-warn-primary\)\}/, 'the peak pill turns amber at peak');
+  // The peak state is computed on the host, never on the client: no second clock to keep in sync.
+  assert.doesNotMatch(client, /peakStatusFor|beijingClock|STATUTORY_HOLIDAYS/, 'the rules live in src/host/peak-hours.js only');
 });

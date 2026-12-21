@@ -16,6 +16,8 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { zcodeBigModelAdapter } from './zcode-bigmodel.js';
 import { EXTRA_BUILTIN_ADAPTERS } from './builtin-providers.js';
+import { BILLING_TEAM_ADAPTERS } from '../billing-team.js';
+import { BILLING_ORG_ADAPTERS } from '../billing-org.js';
 import { compileCustomHttpAdapter } from './custom-http.js';
 import {
   DSH_THIRD_PARTY_CATALOG,
@@ -27,6 +29,7 @@ import {
 } from './dsh-dynamic.js';
 import { ISSUE_REPORT_STATUSES } from '../issue-report.js';
 import { evaluateAutoRedeemRule, isUncertainRedeemFailure, makeAutoRequestId } from '../auto-redeem.js';
+import { peakStatusFor } from '../peak-hours.js';
 import {
   buildStatusSnapshot,
   createTraceScope,
@@ -54,6 +57,52 @@ function presentSnapshot(snapshot, adapter, modelId) {
   } catch {
     return snapshot;
   }
+}
+
+/** The name the user typed for an adapter under its `extra` settings (`displayName`), if any. */
+function displayLabelOf(settings, adapter) {
+  const raw = settings?.providerOverrides?.[adapter.id]?.extra?.displayName;
+  return typeof raw === 'string' ? raw.replace(/\s+/g, ' ').trim().slice(0, 40) : '';
+}
+
+/** Every snapshot of an adapter the user named differently calls it by that name. */
+function applyDisplayName(snapshot, label) {
+  if (!label || !snapshot || typeof snapshot !== 'object') return snapshot;
+  return { ...snapshot, adapterName: label, shortName: label };
+}
+
+/**
+ * A snapshot of an adapter with a published peak-hour rule says whether it is peak right now.
+ * Evaluated on every read, so a cached snapshot still answers for the current time.
+ */
+function withPeak(snapshot, adapterId, now) {
+  if (!snapshot || typeof snapshot !== 'object') return snapshot;
+  if (snapshot.status !== 'ok' && snapshot.status !== 'telemetry') return { ...snapshot, peak: null };
+  return { ...snapshot, peak: peakStatusFor(adapterId, now) };
+}
+
+/**
+ * Billing add-ons (`isBillingAddon`) never route: they hold the second, more privileged key a
+ * provider's billing API needs, and lend their lines to the snapshots of the providers they
+ * cover. Their answers are cached apart from those snapshots, because billing data changes
+ * daily and some of the APIs allow few calls per minute.
+ */
+const BILLING_FACTS_TTL_MS = 10 * 60_000;
+const BILLING_FAILURE_TTL_MS = 2 * 60_000;
+const BILLING_NO_KEY_TTL_MS = 60_000;
+const MAX_FACTS = 12;
+
+/** The add-ons whose provider family covers this snapshot's provider or adapter. */
+function billingAddonsFor(all, adapter, matchCtx) {
+  if (!adapter || adapter.isBillingAddon) return [];
+  const ids = [matchCtx?.rawProviderId, matchCtx?.providerId, adapter.id]
+    .map((value) => String(value || '').toLowerCase())
+    .filter(Boolean);
+  return all.filter((candidate) => {
+    if (!candidate.isBillingAddon || typeof candidate.fetchFacts !== 'function' || !Array.isArray(candidate.families?.include)) return false;
+    if ((candidate.families.excludeAdapters || []).includes(adapter.id)) return false;
+    return ids.some((id) => candidate.families.include.some((pattern) => pattern.test(id)));
+  });
 }
 
 export class QuotaRegistryService {
@@ -95,13 +144,16 @@ export class QuotaRegistryService {
     this.now = now;
     this.logger = logger;
 
-    this.builtinAdapters = [zcodeBigModelAdapter, ...EXTRA_BUILTIN_ADAPTERS];
+    // Billing add-ons come last: they never route, they only lend lines to other adapters' snapshots.
+    this.builtinAdapters = [zcodeBigModelAdapter, ...EXTRA_BUILTIN_ADAPTERS, ...BILLING_ORG_ADAPTERS, ...BILLING_TEAM_ADAPTERS];
     this.programmaticAdapters = new Map();
     this.dropinAdapters = new Map();
     this.dropinErrors = [];
 
     /** Map<cacheKey, { snapshot, fetchedAt, expiresAt, lastHoverAt, errorCount, fingerprint }> */
     this.cache = new Map();
+    // Billing add-ons keep their lines apart from the snapshots they are attached to (see withBillingFacts).
+    this.billingFactsCache = new Map();
     /** Map<cacheKey, Promise<snapshot>> */
     this.inflight = new Map();
   }
@@ -471,7 +523,8 @@ export class QuotaRegistryService {
     const entry = this.cache.get(cacheKey);
     const isManual = reason === 'manual';
     const isHover = reason === 'hover';
-    const present = (snap) => presentSnapshot(snap, adapter, effModel);
+    const displayName = displayLabelOf(settings, adapter);
+    const present = (snap) => withPeak(applyDisplayName(presentSnapshot(snap, adapter, effModel), displayName), adapter.id, now);
 
     // Serve fresh cache on normal poll
     if (!isManual && !isHover && entry && now < entry.expiresAt) {
@@ -538,6 +591,52 @@ export class QuotaRegistryService {
     }
   }
 
+  /**
+   * The lines a billing add-on has for a provider, or [] when its key is not configured. The
+   * result is cached per add-on and key, so a manual refresh does not turn into a call to a
+   * rate-limited billing API; a failure caches an empty answer for a short while only.
+   */
+  async billingFactsOf(addon, { runtime, matchCtx, signal }) {
+    let source = null;
+    try { source = await addon.resolveSource(runtime, { matchCtx }); } catch { source = null; }
+    const key = source ? String(source.fingerprint || 'key') : '';
+    const known = this.billingFactsCache.get(addon.id);
+    if (known && known.key === key && this.now() < known.expiresAt) return known.facts;
+    if (!source) {
+      this.billingFactsCache.set(addon.id, { key, facts: [], expiresAt: this.now() + BILLING_NO_KEY_TTL_MS });
+      return [];
+    }
+    let facts = [];
+    let ttl = BILLING_FACTS_TTL_MS;
+    try {
+      const answer = await addon.fetchFacts(runtime, source, { signal, matchCtx });
+      facts = Array.isArray(answer) ? answer.filter(Boolean) : [];
+    } catch (err) {
+      if (err?.quotaCode === 'caller_aborted' || signal?.aborted) throw err;
+      ttl = BILLING_FAILURE_TTL_MS;
+    }
+    this.billingFactsCache.set(addon.id, { key, facts, expiresAt: this.now() + ttl });
+    return facts;
+  }
+
+  /**
+   * A copy of the snapshot with the lines of every billing add-on that covers it, within the
+   * cap. A line whose label the snapshot already carries is left out: an adapter that shows a
+   * balance split itself keeps the say over that split.
+   */
+  async withBillingFacts(snapshot, { runtime, adapter, matchCtx, signal }) {
+    if (!snapshot || (snapshot.status !== 'ok' && snapshot.status !== 'telemetry')) return snapshot;
+    const addons = billingAddonsFor(this.getAllAdapters(), adapter, matchCtx);
+    if (addons.length === 0) return snapshot;
+    const groups = await Promise.all(addons.map((addon) => this.billingFactsOf(addon, { runtime, matchCtx, signal })));
+    const facts = [...(snapshot.facts || [])];
+    for (const fact of groups.flat()) {
+      if (facts.length >= MAX_FACTS) break;
+      if (!facts.some((own) => own.label === fact.label)) facts.push(fact);
+    }
+    return facts.length === (snapshot.facts || []).length ? snapshot : { ...snapshot, facts };
+  }
+
   async _executeFetch(adapter, { cacheKey, matchCtx, force, isHover, signal, skipAutoRedeem = false }) {
     const runtime = this.makeRuntime();
     const now = this.now();
@@ -590,7 +689,10 @@ export class QuotaRegistryService {
     }
 
     try {
-      const snap = await quotaTraceStorage.run(trace, () => adapter.fetch(runtime, source, { signal, matchCtx }));
+      const snap = await this.withBillingFacts(
+        await quotaTraceStorage.run(trace, () => adapter.fetch(runtime, source, { signal, matchCtx })),
+        { runtime, adapter, matchCtx, signal },
+      );
       // Adapters may return an error snapshot instead of throwing.
       this.attachIssueReport(snap, { adapter, matchCtx, source, trace, reason, settings: runtime.settings });
       const fetchedAt = snap.fetchedAt || now;
@@ -915,6 +1017,7 @@ export class QuotaRegistryService {
         detectedSource: sourceInfo ? sourceInfo.source : null,
         hasCredential: Boolean(sourceInfo),
         supportsAutoRedeem: typeof adapter.redeemResetCard === 'function',
+        billingAddon: Boolean(adapter.isBillingAddon),
         storedCredential: credPreview,
         override: settings.providerOverrides?.[adapter.id] || null,
         latestStatus: latestSnapshot ? latestSnapshot.status : null,

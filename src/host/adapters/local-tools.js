@@ -3,9 +3,10 @@
  * their own, or whose usage is only exposed through a local CLI / database.
  *
  *  - Oh My Pi (`omp`): `omp usage --json` is the documented machine-readable
- *    way to list plan limits across the providers omp is signed in to. The JSON
- *    schema is not published, so the parser is tolerant by design and reports
- *    the top-level keys it could not interpret instead of failing silently.
+ *    way to list plan limits across the providers omp is signed in to. Its JSON
+ *    shape follows `UsageReport` in oh-my-pi's packages/ai/src/usage.ts, but no
+ *    schema is published, so the parser stays tolerant and reports the top-level
+ *    keys it could not interpret instead of failing silently.
  *  - WorkBuddy (Tencent): no official quota API. `~/.workbuddy/workbuddy.db`
  *    records credits and requests consumed on this machine; it says nothing
  *    about the remaining plan balance, which only the WorkBuddy app shows.
@@ -17,31 +18,62 @@ import path from 'node:path';
 import { buildStatusSnapshot, clampPct, fetchJson, makeWindow, quotaError, toNumber } from './types.js';
 
 /**
+ * argv of the documented `omp usage --json` command, shared by both spawn
+ * sites below. `--no-extensions` is the official flag that skips extension
+ * discovery (`UsageCommandArgs.noExtensions` in oh-my-pi's
+ * packages/coding-agent/src/cli/usage-cli.ts): a status-bar poll must not load
+ * and run the user's extension code.
+ */
+const OMP_USAGE_ARGS = ['usage', '--json', '--no-extensions'];
+/** The command line as it was before `--no-extensions` existed. */
+const OMP_USAGE_ARGS_PLAIN = ['usage', '--json'];
+
+/**
  * Run the documented `omp usage --json` command. The command line is a constant:
  * the executable is never taken from settings, so plugin settings cannot turn
  * into arbitrary code execution. stderr is never surfaced (account identifiers).
+ * `execFileImpl` is replaced only by the tests, which never run a real omp.
+ *
+ * The flag is the one addition to the documented command line, so it is the one thing that can
+ * make an older omp fail. A run that exits non-zero or prints something other than JSON (its
+ * help text, for an unknown flag) is repeated once with the plain command line; only the
+ * executable missing or a timeout is final on the first run.
  */
-function runOmpUsage(timeout = 25_000) {
+export function runOmpUsage(timeout = 25_000, execFileImpl = execFile) {
+  const options = { timeout, maxBuffer: 8 * 1024 * 1024, windowsHide: true };
   return new Promise((resolve, reject) => {
-    const file = process.platform === 'win32' ? 'omp.cmd' : 'omp';
-    const onDone = (err, stdout) => {
-      if (err) {
-        if (err.code === 'ENOENT') {
-          reject(quotaError('not_found', 'omp executable not found'));
+    const attempt = (args, onDone) => {
+      const file = process.platform === 'win32' ? 'omp.cmd' : 'omp';
+      execFileImpl(file, args, options, (err, stdout) => {
+        if (err && err.code === 'ENOENT' && process.platform === 'win32') {
+          execFileImpl('omp', args, options, onDone);
           return;
         }
-        const killed = err.killed || err.signal === 'SIGTERM';
-        reject(quotaError(killed ? 'network_error' : 'parse_error', killed ? 'omp usage --json timed out' : 'omp usage --json exited non-zero'));
-        return;
-      }
-      resolve(String(stdout || ''));
+        onDone(err, stdout);
+      });
     };
-    execFile(file, ['usage', '--json'], { timeout, maxBuffer: 8 * 1024 * 1024, windowsHide: true }, (err, stdout) => {
-      if (err && err.code === 'ENOENT' && process.platform === 'win32') {
-        execFile('omp', ['usage', '--json'], { timeout, maxBuffer: 8 * 1024 * 1024, windowsHide: true }, onDone);
+    const failure = (err) => {
+      if (err.code === 'ENOENT') return quotaError('not_found', 'omp executable not found');
+      const killed = err.killed || err.signal === 'SIGTERM';
+      return quotaError(killed ? 'network_error' : 'parse_error', killed ? 'omp usage --json timed out' : 'omp usage --json exited non-zero');
+    };
+    attempt(OMP_USAGE_ARGS, (err, stdout) => {
+      const text = String(stdout || '');
+      if (!err && text.trim().startsWith('{')) {
+        resolve(text);
         return;
       }
-      onDone(err, stdout);
+      // An omp released before the flag rejects it (non-zero exit, or its help text instead of
+      // JSON). The plain command line works there, so that is the one retry. A missing
+      // executable or a timeout would fail the same way twice and is final.
+      if (err && (err.code === 'ENOENT' || err.killed || err.signal === 'SIGTERM')) {
+        reject(failure(err));
+        return;
+      }
+      attempt(OMP_USAGE_ARGS_PLAIN, (plainErr, plainOut) => {
+        if (plainErr) reject(failure(plainErr));
+        else resolve(String(plainOut || ''));
+      });
     });
   });
 }
@@ -58,10 +90,12 @@ const WINDOW_LIST_KEYS = ['windows', 'limits', 'meters', 'quotas', 'buckets', 'q
 const RESET_KEYS = ['resetAt', 'resetsAt', 'reset_time', 'resetTime', 'reset', 'reset_at'];
 
 function windowName(entry, index) {
-  for (const key of ['label', 'name', 'window', 'id', 'kind', 'type']) {
-    if (typeof entry?.[key] === 'string' && entry[key].trim()) return entry[key].trim().slice(0, 24);
-  }
-  return `window-${index + 1}`;
+  const text = (value) => (typeof value === 'string' && value.trim() ? value.trim().slice(0, 24) : '');
+  // The current omp shape names a limit in `label`; without one, the model or
+  // provider it is scoped to still says what it covers. The other keys belong to
+  // the older flat shapes.
+  const scoped = [entry?.scope?.modelId, entry?.scope?.provider].map(text).filter(Boolean).join(' · ').slice(0, 40);
+  return text(entry?.label) || scoped || ['name', 'window', 'id', 'kind', 'type'].map((key) => text(entry?.[key])).find(Boolean) || `window-${index + 1}`;
 }
 
 /** `reset` may be an ISO timestamp, epoch seconds / ms, or a relative "{ value, unit }". */
@@ -91,12 +125,20 @@ export function parseOmpWindows(report) {
   }
   entries.forEach((entry, index) => {
     if (!entry || typeof entry !== 'object') return;
-    const usedPctRaw = firstNumber(entry, ['usedPercent', 'used_percent', 'percent']);
-    const usedFracRaw = firstNumber(entry, ['utilization', 'usedRatio', 'used_ratio']);
-    const remPctRaw = firstNumber(entry, ['remainingPercent', 'remaining_percent']);
-    const remFracRaw = firstNumber(entry, ['remainingFraction', 'remaining_fraction', 'remainingRatio']);
-    const usedCount = firstNumber(entry, ['used', 'usage']);
-    const total = firstNumber(entry, ['total', 'limit', 'allowance', 'entitlement']);
+    // Both output shapes have to parse. Older or simplified sources put the
+    // numbers on the entry itself; the current omp nests them in `amount` and
+    // the reset time in `window.resetsAt` (UsageLimit in oh-my-pi's
+    // packages/ai/src/usage.ts), where a `percent` unit means `used` and
+    // `remaining` are already percentages and any other unit leaves counts for
+    // `used / limit`. The flat keys win wherever both shapes are present.
+    const amount = entry.amount && typeof entry.amount === 'object' ? entry.amount : null;
+    const percent = amount?.unit === 'percent';
+    const usedPctRaw = firstNumber(entry, ['usedPercent', 'used_percent', 'percent']) ?? (percent ? toNumber(amount.used) : null);
+    const usedFracRaw = firstNumber(entry, ['utilization', 'usedRatio', 'used_ratio']) ?? toNumber(amount?.usedFraction);
+    const remPctRaw = firstNumber(entry, ['remainingPercent', 'remaining_percent']) ?? (percent ? toNumber(amount.remaining) : null);
+    const remFracRaw = firstNumber(entry, ['remainingFraction', 'remaining_fraction', 'remainingRatio']) ?? toNumber(amount?.remainingFraction);
+    const usedCount = firstNumber(entry, ['used', 'usage']) ?? (percent ? null : toNumber(amount?.used));
+    const total = firstNumber(entry, ['total', 'limit', 'allowance', 'entitlement']) ?? (percent ? null : toNumber(amount?.limit));
     const name = windowName(entry, index);
 
     let usedPercent = usedPctRaw !== null ? clampPct(usedPctRaw) : null;
@@ -120,12 +162,130 @@ export function parseOmpWindows(report) {
       remainingPercent,
       used: usedCount,
       total,
-      resetsAt: RESET_KEYS.map((key) => resetToMs(entry[key])).find((ms) => ms !== null) ?? null,
+      resetsAt: RESET_KEYS.map((key) => resetToMs(entry[key])).find((ms) => ms !== null) ?? resetToMs(entry.window?.resetsAt) ?? null,
     });
     if (window) windows.push(window);
     else unparsed.push(Object.keys(entry).filter((k) => k !== '__key').slice(0, 8).join(','));
   });
   return { windows, unparsed, listKey };
+}
+
+const OMP_STALE_AFTER_MS = 30 * 60_000;
+const OMP_MAX_ABSOLUTE_FACTS = 6;
+
+/** Names for the absolute units of `amount.unit`; a percent limit is a window, and `unknown` has no readable name. */
+const OMP_UNIT_NAMES = {
+  tokens: { zh: 'Token', en: 'tokens' },
+  requests: { zh: '次请求', en: 'requests' },
+  credits: { zh: '点额度', en: 'credits' },
+  usd: { zh: '美元', en: 'USD' },
+  minutes: { zh: '分钟', en: 'minutes' },
+  bytes: { zh: '字节', en: 'bytes' },
+};
+
+/** `12-21 18:05` on the user's own clock. */
+function ompClock(ms) {
+  const d = new Date(ms);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** At most two decimals and grouped thousands, in a fixed format so tests do not depend on the machine locale. */
+function ompAmount(n) {
+  return Number(n).toLocaleString('en-US', { maximumFractionDigits: 2 });
+}
+
+/**
+ * Facts for the card, read off one UsageReport as oh-my-pi defines it in
+ * packages/ai/src/usage.ts: the subscription plan, every limit with an
+ * absolute cap that is not a percentage window, and when the report was last
+ * fetched. omp keeps serving the previous successful report when a refresh
+ * fails, so `fetchedAt` can lag far behind `generatedAt`; that is flagged
+ * rather than passed off as live. Only values that are present become facts,
+ * and nothing that identifies an account is copied.
+ */
+export function parseOmpFacts(report, generatedAt, now = Date.now()) {
+  const facts = [];
+  const plan = typeof report?.metadata?.subscriptionPlan === 'string' ? report.metadata.subscriptionPlan.trim() : '';
+  if (plan) facts.push({ label: '套餐', labelEn: 'Plan', value: plan.slice(0, 40) });
+
+  let absolute = 0;
+  for (const limit of Array.isArray(report?.limits) ? report.limits : []) {
+    const amount = limit?.amount;
+    const unit = amount && Object.hasOwn(OMP_UNIT_NAMES, amount.unit) ? OMP_UNIT_NAMES[amount.unit] : null;
+    const cap = toNumber(amount?.limit);
+    let used = toNumber(amount?.used);
+    const remaining = toNumber(amount?.remaining);
+    if (used === null && remaining !== null && cap !== null) used = cap - remaining;
+    if (!unit || cap === null || !(cap > 0) || used === null) continue;
+    if (absolute >= OMP_MAX_ABSOLUTE_FACTS) break;
+    absolute += 1;
+    const model = String(limit.scope?.modelId || '').trim().slice(0, 40);
+    const label = [String(limit.label || '').trim().slice(0, 24), model].filter(Boolean).join(' · ') || unit.zh;
+    const resetsAt = resetToMs(limit.window?.resetsAt);
+    facts.push({
+      label, labelEn: label,
+      value: `已用 ${ompAmount(used)} / ${ompAmount(cap)} ${unit.zh}`,
+      valueEn: `${ompAmount(used)} / ${ompAmount(cap)} ${unit.en} used`,
+      ...(resetsAt === null ? {} : { sub: `重置于 ${ompClock(resetsAt)}`, subEn: `resets ${ompClock(resetsAt)}` }),
+    });
+  }
+
+  const fetchedAt = resetToMs(report?.fetchedAt);
+  if (fetchedAt !== null) {
+    const stale = (resetToMs(generatedAt) ?? now) - fetchedAt > OMP_STALE_AFTER_MS;
+    facts.push({
+      label: '数据取自', labelEn: 'Data as of', value: ompClock(fetchedAt),
+      ...(stale ? { tone: 'mid', sub: '上游暂不可用，显示的是上一次成功的结果', subEn: 'Upstream unavailable; showing the last successful result' } : {}),
+    });
+  }
+  return facts;
+}
+
+/**
+ * The snapshot for what `omp usage --json` printed. Kept apart from running
+ * the command so both output shapes can be tested without a real omp.
+ */
+export function snapshotFromOmpUsage(stdout, { source = 'omp usage --json', matchCtx = null, now = Date.now() } = {}) {
+  let parsed;
+  try { parsed = JSON.parse(stdout); } catch { throw quotaError('parse_error', 'omp usage --json did not return JSON'); }
+  const reports = Array.isArray(parsed?.reports) ? parsed.reports : [];
+  const providerOf = (report) => String(report?.provider || report?.providerId || report?.vendor || '').toLowerCase();
+  const model = String(matchCtx?.modelId || '').toLowerCase();
+  // Prefer the report whose provider matches the selected model, else the first with windows.
+  const ordered = [...reports].sort((a, b) => Number(/claude|sonnet|opus/.test(model) && /anthropic|claude/.test(providerOf(b)) ? 1 : 0) - Number(/claude|sonnet|opus/.test(model) && /anthropic|claude/.test(providerOf(a)) ? 1 : 0));
+  let best = null;
+  const unparsed = [];
+  for (const report of ordered) {
+    const result = parseOmpWindows(report);
+    if (result.windows.length > 0 && !best) best = { report, ...result };
+    else if (result.windows.length === 0) unparsed.push(...result.unparsed.map((u) => `${providerOf(report) || 'report'}{${u}}`));
+  }
+  if (!best) {
+    return buildStatusSnapshot(ohMyPiAdapter, {
+      status: 'stub',
+      kind: 'plan',
+      source,
+      statusMessage: `omp 未返回可识别的额度窗口（omp usage 的 JSON 结构未公开）。返回的顶层字段：${Object.keys(parsed || {}).join(', ')}${reports[0] ? `；报告字段：${Object.keys(reports[0]).join(', ')}` : ''}${unparsed.length ? `；未识别：${unparsed.slice(0, 3).join(' | ')}` : ''}`,
+      statusMessageEn: `omp returned no recognised quota windows (its JSON schema is unpublished). Top-level keys: ${Object.keys(parsed || {}).join(', ')}${reports[0] ? `; report keys: ${Object.keys(reports[0]).join(', ')}` : ''}`,
+      fetchedAt: now,
+    });
+  }
+  const provider = providerOf(best.report) || 'omp';
+  const tierLabel = String(best.report?.plan || best.report?.tier || best.report?.planName || '').trim().slice(0, 24);
+  return buildStatusSnapshot(ohMyPiAdapter, {
+    status: 'ok',
+    kind: 'plan',
+    source: `${source} · ${provider}`,
+    plan: { productName: `Oh My Pi · ${provider}`, tier: provider, tierLabel, version: '', level: provider, validEnd: '', renewAt: '' },
+    windows: best.windows,
+    facts: parseOmpFacts(best.report, parsed.generatedAt, now),
+    coverage: `Oh My Pi 已登录的 ${provider} 账号额度`,
+    coverageEn: `Plan limits of the ${provider} account signed in to Oh My Pi`,
+    note: '数据来自官方命令 omp usage --json（按已登录账号实时查询）。单击胶囊立即刷新。',
+    noteEn: 'Served by the official omp usage --json command (live, per signed-in account). Click chip to refresh.',
+    fetchedAt: now,
+  });
 }
 
 export const ohMyPiAdapter = {
@@ -180,6 +340,7 @@ export const ohMyPiAdapter = {
         status: 'ok', kind: 'plan', source: source.source,
         plan: { productName: 'Oh My Pi', version: '', level: '', validEnd: '', renewAt: '' },
         windows, coverage: 'Oh My Pi（自定义端点）', coverageEn: 'Oh My Pi (custom endpoint)',
+        facts: parseOmpFacts(body?.reports?.[0] || body, body?.generatedAt, now),
         fetchedAt: now,
       });
     }
@@ -199,44 +360,7 @@ export const ohMyPiAdapter = {
       }
       throw err;
     }
-    let parsed;
-    try { parsed = JSON.parse(stdout); } catch { throw quotaError('parse_error', 'omp usage --json did not return JSON'); }
-    const reports = Array.isArray(parsed?.reports) ? parsed.reports : [];
-    const providerOf = (report) => String(report?.provider || report?.providerId || report?.vendor || '').toLowerCase();
-    const model = String(matchCtx?.modelId || '').toLowerCase();
-    // Prefer the report whose provider matches the selected model, else the first with windows.
-    const ordered = [...reports].sort((a, b) => Number(/claude|sonnet|opus/.test(model) && /anthropic|claude/.test(providerOf(b)) ? 1 : 0) - Number(/claude|sonnet|opus/.test(model) && /anthropic|claude/.test(providerOf(a)) ? 1 : 0));
-    let best = null;
-    const unparsed = [];
-    for (const report of ordered) {
-      const result = parseOmpWindows(report);
-      if (result.windows.length > 0 && !best) best = { report, ...result };
-      else if (result.windows.length === 0) unparsed.push(...result.unparsed.map((u) => `${providerOf(report) || 'report'}{${u}}`));
-    }
-    if (!best) {
-      return buildStatusSnapshot(this, {
-        status: 'stub',
-        kind: 'plan',
-        source: source.source,
-        statusMessage: `omp 未返回可识别的额度窗口（omp usage 的 JSON 结构未公开）。返回的顶层字段：${Object.keys(parsed || {}).join(', ')}${reports[0] ? `；报告字段：${Object.keys(reports[0]).join(', ')}` : ''}${unparsed.length ? `；未识别：${unparsed.slice(0, 3).join(' | ')}` : ''}`,
-        statusMessageEn: `omp returned no recognised quota windows (its JSON schema is unpublished). Top-level keys: ${Object.keys(parsed || {}).join(', ')}${reports[0] ? `; report keys: ${Object.keys(reports[0]).join(', ')}` : ''}`,
-        fetchedAt: now,
-      });
-    }
-    const provider = providerOf(best.report) || 'omp';
-    const tierLabel = String(best.report?.plan || best.report?.tier || best.report?.planName || '').trim().slice(0, 24);
-    return buildStatusSnapshot(this, {
-      status: 'ok',
-      kind: 'plan',
-      source: `${source.source} · ${provider}`,
-      plan: { productName: `Oh My Pi · ${provider}`, tier: provider, tierLabel, version: '', level: provider, validEnd: '', renewAt: '' },
-      windows: best.windows,
-      coverage: `Oh My Pi 已登录的 ${provider} 账号额度`,
-      coverageEn: `Plan limits of the ${provider} account signed in to Oh My Pi`,
-      note: '数据来自官方命令 omp usage --json（按已登录账号实时查询）。单击胶囊立即刷新。',
-      noteEn: 'Served by the official omp usage --json command (live, per signed-in account). Click chip to refresh.',
-      fetchedAt: now,
-    });
+    return snapshotFromOmpUsage(stdout, { source: source.source, matchCtx, now });
   },
 };
 

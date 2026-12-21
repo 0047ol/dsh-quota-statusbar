@@ -649,10 +649,13 @@ test('MiniMax: no-plan keys get a clear telemetry / Admin-balance state and real
     assert.equal(wallet.snapshot.balance.amount, -7.3);
     assert.equal(wallet.snapshot.balance.currency, 'USD');
     assert.equal(wallet.snapshot.plan.tierLabel, 'PAYG');
-    assert.deepEqual(seen, [
+    // The adapter's own two requests come first. An Admin Key being configured, the billing
+    // add-on then asks the admin API for its lines (cached, so not on every refresh).
+    assert.deepEqual(seen.slice(0, 2), [
       'https://api.minimax.io/v1/api/openplatform/coding_plan/remains',
       'https://api.minimax.io/v1/admin/balance',
     ]);
+    assert.ok(seen.slice(2).length > 0 && seen.slice(2).every((u) => u.startsWith('https://api.minimax.io/v1/admin/')), `the billing add-on stays on the admin API: ${JSON.stringify(seen)}`);
 
     // 3. Admin Key of the wrong type (403 token_type_mismatch) still degrades to telemetry and says why
     const regBadAdmin = new QuotaRegistryService({
@@ -1311,7 +1314,9 @@ test('Provider fixes from the official docs: OpenRouter, OpenCode, StepFun, Olla
     assert.deepEqual(out.snapshot.windows.map((w) => [w.id, w.usedPercent, w.resetsAt]), [
       ['fiveHour', 30, Date.parse('2026-12-13T15:00:00Z')], ['weekly', 100, Date.parse('2026-12-14T00:00:00Z')], ['monthly', 50, Date.parse('2027-01-01T00:00:00Z')],
     ]);
-    assert.deepEqual(seen, ['https://opencode.ai/inference/go/v1/usage'], 'the documented endpoint alone satisfies the query');
+    assert.equal(seen[0], 'https://opencode.ai/inference/go/v1/usage', 'the documented endpoint is asked first and satisfies the query');
+    // The key's expiry is an optional follow-up on the same host; its 404 above changed nothing.
+    assert.ok(seen.slice(1).every((u) => u === 'https://opencode.ai/console/api/v2/me'), `no other endpoint is contacted: ${JSON.stringify(seen)}`);
     const denied = await registry({ OPENCODE_API_KEY: 'oc_sk_payg' }, async () => jsonRes({ type: 'error', error: { type: 'EntitlementError', message: 'OpenCode Go subscription required.' } }, 403))
       .getQuota({ provider: 'opencode-go', model: 'm', reason: 'manual' });
     assert.equal(denied.snapshot.status, 'auth_failed');
@@ -1373,7 +1378,11 @@ test('Provider fixes from the official docs: OpenRouter, OpenCode, StepFun, Olla
     const team = await registry({ QUOTA_GROK_MANAGEMENT_KEY: 'xai-mgmt-key', XAI_TEAM_ID: 'team-123' }, async (url) => { seen.push(String(url)); return jsonRes(invoice); })
       .getQuota({ provider: 'xai', model: 'grok-4', reason: 'manual' });
     assert.equal(team.snapshot.status, 'ok', team.snapshot.statusMessage);
-    assert.deepEqual(seen, ['https://management-api.x.ai/v1/billing/teams/team-123/postpaid/invoice/preview']);
+    const invoiceUrl = 'https://management-api.x.ai/v1/billing/teams/team-123/postpaid/invoice/preview';
+    assert.equal(seen[0], invoiceUrl, 'the adapter reads the invoice preview');
+    // A management key being at hand, the billing add-on reads the same preview for the period's
+    // amount (cached, so not on every refresh). Nothing outside that endpoint is contacted.
+    assert.ok(seen.length <= 2 && seen.every((u) => u === invoiceUrl), `only the preview endpoint: ${JSON.stringify(seen)}`);
     assert.deepEqual(team.snapshot.windows.map((w) => [w.id, w.usedPercent, w.used, w.total]), [['spendingLimit', 22.5, 45, 200]]);
     assert.deepEqual([team.snapshot.balance.amount, team.snapshot.balance.parts[0].amount], [45, 15]);
     const noTeam = await registry({ QUOTA_GROK_MANAGEMENT_KEY: 'xai-mgmt-key' }, async () => { throw new Error('must not fetch'); })

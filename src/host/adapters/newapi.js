@@ -74,6 +74,155 @@ export function explainNewApiRejection(message, { userId = '' } = {}) {
   return null;
 }
 
+const pad2 = (n) => String(n).padStart(2, '0');
+
+/** `2026-12-21 15:04` in the host's local time. */
+function stamp(ms) {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+/** `moneyOf(units)(value)` formats an amount in the site's display currency. */
+function moneyOf(units) {
+  const sign = units.currency === 'CNY' ? '¥' : units.currency === 'USD' ? '$' : '';
+  const suffix = sign ? '' : ` ${units.currency}`;
+  return (value) => `${sign}${value.toFixed(2)}${suffix}`;
+}
+
+/**
+ * What else the personal access token can read about the account, one line each: the referral
+ * rebate (already in the account record), the user group's billing ratio, the per-token
+ * allowances and an active subscription. Every request is optional: a site without the endpoint,
+ * or a token without the scope for it, only leaves its own line out.
+ */
+async function collectAccountFacts(runtime, source, headers, user, units, signal) {
+  const money = moneyOf(units);
+  const cash = (quotaUnits) => money(round2((quotaUnits / units.perUnit) * units.rate));
+  const facts = [];
+  const optional = async (path) => {
+    try {
+      return await fetchJson(`${source.baseUrl}${path}`, { headers, signal, fetchImpl: runtime.fetchImpl });
+    } catch (err) {
+      if (err?.quotaCode === 'caller_aborted' || signal?.aborted) throw err;
+      return null;
+    }
+  };
+
+  const rebate = toNumber(user.aff_quota);
+  const invitees = toNumber(user.aff_count);
+  if ((rebate !== null && rebate > 0) || (invitees !== null && invitees > 0)) {
+    facts.push({
+      label: '邀请返利',
+      labelEn: 'Referral rebate',
+      value: cash(rebate ?? 0),
+      sub: invitees ? `已邀请 ${invitees} 人` : '',
+      subEn: invitees ? `${invitees} invited` : '',
+    });
+  }
+
+  // `/api/user/self/groups` maps each usable group to its billing ratio and description.
+  const groupsBody = await optional('/api/user/self/groups');
+  const groups = groupsBody?.data && typeof groupsBody.data === 'object' ? groupsBody.data : null;
+  const own = typeof user.group === 'string' && groups ? groups[user.group] : null;
+  if (own && own.ratio !== undefined && own.ratio !== null) {
+    const desc = typeof own.desc === 'string' ? own.desc.trim().slice(0, 40) : '';
+    facts.push({
+      label: '分组倍率',
+      labelEn: 'Group ratio',
+      value: typeof own.ratio === 'number' ? `${own.ratio}×` : String(own.ratio),
+      valueEn: typeof own.ratio === 'number' ? `${own.ratio}x` : String(own.ratio),
+      sub: desc,
+      subEn: desc,
+    });
+  }
+
+  // The most-used enabled tokens, never more than five lines.
+  const tokensBody = await optional('/api/token/?p=1&page_size=20');
+  const data = tokensBody?.data;
+  const tokens = Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []);
+  const live = tokens.filter((t) => t && typeof t === 'object' && Number(t.status) === 1);
+  live.sort((a, b) => (toNumber(b.used_quota) ?? 0) - (toNumber(a.used_quota) ?? 0));
+  for (const token of live.slice(0, 5)) {
+    const name = String(token.name || '').trim().slice(0, 30) || '未命名';
+    const remain = toNumber(token.remain_quota);
+    const spent = toNumber(token.used_quota);
+    const expiry = toNumber(token.expired_time);
+    const expiryText = expiry !== null && expiry > 0 ? stamp(expiry * 1000) : '';
+    const spentText = spent !== null ? cash(spent) : '';
+    facts.push({
+      label: `令牌「${name}」`,
+      labelEn: `Token "${name}"`,
+      value: token.unlimited_quota === true ? '无限额度' : (remain !== null ? cash(remain) : ''),
+      valueEn: token.unlimited_quota === true ? 'unlimited' : undefined,
+      sub: [spentText ? `已用 ${spentText}` : '', expiryText ? `${expiryText} 到期` : ''].filter(Boolean).join(' · '),
+      subEn: [spentText ? `${spentText} used` : '', expiryText ? `expires ${expiryText}` : ''].filter(Boolean).join(' · '),
+    });
+  }
+
+  // Only current releases have subscriptions; `subscriptions` lists the active ones.
+  const subscriptionBody = await optional('/api/subscription/self');
+  for (const item of (Array.isArray(subscriptionBody?.subscriptions) ? subscriptionBody.subscriptions : []).slice(0, 2)) {
+    const subscription = item?.subscription;
+    const total = toNumber(subscription?.amount_total);
+    const spent = toNumber(subscription?.amount_used);
+    if (total === null || spent === null) continue;
+    const reset = toNumber(subscription.next_reset_time);
+    const end = toNumber(subscription.end_time);
+    const resets = reset !== null && reset > 0 ? stamp(reset * 1000) : '';
+    const expires = !resets && end !== null && end > 0 ? stamp(end * 1000) : '';
+    facts.push({
+      label: '订阅额度',
+      labelEn: 'Subscription',
+      value: `已用 ${cash(spent)} / ${cash(total)}`,
+      valueEn: `${cash(spent)} used of ${cash(total)}`,
+      sub: resets ? `下次重置 ${resets}` : (expires ? `到期 ${expires}` : ''),
+      subEn: resets ? `resets ${resets}` : (expires ? `expires ${expires}` : ''),
+    });
+  }
+
+  return facts.filter((fact) => fact && fact.value);
+}
+
+/**
+ * What the account spent since this machine's midnight. `/api/log/self/stat` sums the
+ * consumption logs between two timestamps (the site's own dashboard asks the same way), so
+ * "today" starts at local midnight. On current builds a scoped token needs `usage:read` for it:
+ * a refusal leaves the figure out, it never fails the balance.
+ */
+async function fetchTodayUsage(runtime, source, headers, units, now, signal) {
+  const none = { amount: null, hint: '', hintEn: '' };
+  const midnight = new Date(now);
+  midnight.setHours(0, 0, 0, 0);
+  const url = `${source.baseUrl}/api/log/self/stat?start_timestamp=${Math.floor(midnight.getTime() / 1000)}&end_timestamp=${Math.floor(now / 1000)}`;
+  let body;
+  try {
+    body = await fetchJson(url, { headers, signal, fetchImpl: runtime.fetchImpl });
+  } catch (err) {
+    if (err?.quotaCode === 'caller_aborted' || signal?.aborted) throw err;
+    if (/usage:read/i.test(String(err?.serverMessage || ''))) {
+      return {
+        amount: null,
+        hint: '访问令牌没有 usage:read 权限，未显示今日已用；重新生成令牌时授予该权限即可。',
+        hintEn: 'The access token lacks the usage:read scope, so today\'s spending is not shown; grant it when generating the token.',
+      };
+    }
+    return none;
+  }
+  const spent = toNumber(body?.data?.quota);
+  if (body?.success === false || spent === null) return none;
+  return { amount: round2((spent / units.perUnit) * units.rate), hint: '', hintEn: '' };
+}
+
+/**
+ * The site's own name when it set one, else nothing (the adapter's own name is used; a name the
+ * user typed under `displayName` is applied by the registry on top). "New API" is that field's
+ * default and is not treated as a name of its own.
+ */
+export function newApiDisplayLabel(statusData) {
+  const site = String(statusData?.system_name || '').replace(/\s+/g, ' ').trim().slice(0, 40);
+  return site && !/^new\s*api$/i.test(site) ? site : '';
+}
+
 export const newApiAdapter = {
   id: 'newapi',
   name: 'NewAPI',
@@ -85,8 +234,8 @@ export const newApiAdapter = {
   // Every provider served by the site registered as this adapter's Base URL is routed here
   // (see QuotaRegistryService.resolveAdapter), whatever that provider is called.
   matchesConfiguredHost: true,
-  setupHintZh: '在 NewAPI「个人设置」生成系统访问令牌；v0.8 / v0.9 站点还要在「附加参数」里填用户 ID，例如 {"userId": 12}。',
-  setupHintEn: 'Generate a system access token on the NewAPI personal settings page; v0.8 / v0.9 sites also need the user ID under "Extra parameters", e.g. {"userId": 12}.',
+  setupHintZh: '在 NewAPI「个人设置」生成系统访问令牌；v0.8 / v0.9 站点还要在「附加参数」里填用户 ID，例如 {"userId": 12}；显示名称默认取站点的系统名称，也可用 displayName 指定。',
+  setupHintEn: 'Generate a system access token on the NewAPI personal settings page; v0.8 / v0.9 sites also need the user ID under "Extra parameters", e.g. {"userId": 12}; the name shown defaults to the site\'s system name and can be set with displayName.',
   // Shown as the example in the settings field for the adapter's `extra` parameters.
   extraHint: '{"userId": 12}',
   description: 'NewAPI 用户余额：用个人访问令牌读取账户剩余额度、已用额度与请求数',
@@ -156,9 +305,14 @@ export const newApiAdapter = {
     const quota = toNumber(user?.quota);
     if (!user || quota === null) throw quotaError('parse_error', 'NewAPI response missing the user quota');
 
-    // Optional: only decides the unit and the currency the amount is shown in.
+    // Optional: decides the unit and the currency of the amounts, and names the site.
     const statusBody = await maybeFetchJson(`${source.baseUrl}/api/status`, { signal, fetchImpl: runtime.fetchImpl });
-    const units = newApiQuotaUnits(statusBody?.data && typeof statusBody.data === 'object' ? statusBody.data : null);
+    const statusData = statusBody?.data && typeof statusBody.data === 'object' ? statusBody.data : null;
+    const units = newApiQuotaUnits(statusData);
+    const today = await fetchTodayUsage(runtime, source, headers, units, now, signal);
+    const facts = await collectAccountFacts(runtime, source, headers, user, units, signal);
+    const label = newApiDisplayLabel(statusData);
+    const who = label || this.shortName;
 
     const amount = round2((quota / units.perUnit) * units.rate);
     const used = toNumber(user.used_quota);
@@ -166,30 +320,37 @@ export const newApiAdapter = {
     const requests = toNumber(user.request_count);
     const account = String(user.display_name || user.username || '').trim().slice(0, 40);
     const group = typeof user.group === 'string' ? user.group.trim().slice(0, 40) : '';
-    const money = (value) => `${units.currency === 'CNY' ? '¥' : units.currency === 'USD' ? '$' : ''}${value.toFixed(2)}${units.currency === 'CNY' || units.currency === 'USD' ? '' : ` ${units.currency}`}`;
+    const money = moneyOf(units);
     const factsZh = [
       account,
       group ? `分组 ${group}` : '',
-      usedAmount !== null ? `已用 ${money(usedAmount)}` : '',
+      today.amount !== null ? `今日已用 ${money(today.amount)}` : '',
+      usedAmount !== null ? `累计已用 ${money(usedAmount)}` : '',
       requests !== null ? `请求 ${requests} 次` : '',
     ].filter(Boolean).join(' · ');
     const factsEn = [
       account,
       group ? `group ${group}` : '',
-      usedAmount !== null ? `used ${money(usedAmount)}` : '',
-      requests !== null ? `${requests} requests` : '',
+      today.amount !== null ? `today ${money(today.amount)}` : '',
+      usedAmount !== null ? `used in total ${money(usedAmount)}` : '',
+      requests !== null ? `${requests} requests in total` : '',
     ].filter(Boolean).join(' · ');
+    const hint = today.hint ? ` ${today.hint}` : '';
+    const hintEn = today.hintEn ? ` ${today.hintEn}` : '';
 
-    return buildStatusSnapshot(this, {
+    const snap = buildStatusSnapshot(this, {
       status: 'ok',
       kind: 'balance',
       source: source.source,
       balance: { amount, currency: units.currency, parts: [] },
-      coverage: `NewAPI 账户余额${factsZh ? ` · ${factsZh}` : ''}`,
-      coverageEn: `NewAPI account balance${factsEn ? ` · ${factsEn}` : ''}`,
-      note: '余额属于该 NewAPI 账户，账户下的所有令牌与模型共用。数据来自 /api/user/self（个人访问令牌）。单击胶囊立即刷新。',
-      noteEn: 'The balance belongs to this NewAPI account and is shared by all of its tokens and models. Data from /api/user/self (personal access token). Click chip to refresh.',
+      facts,
+      coverage: `${who} 账户余额${factsZh ? ` · ${factsZh}` : ''}`,
+      coverageEn: `${who} account balance${factsEn ? ` · ${factsEn}` : ''}`,
+      note: `余额属于该 ${who} 账户，账户下的所有令牌与模型共用。数据来自 /api/user/self 与 /api/log/self/stat（个人访问令牌）。单击胶囊立即刷新。${hint}`,
+      noteEn: `The balance belongs to this ${who} account and is shared by all of its tokens and models. Data from /api/user/self and /api/log/self/stat (personal access token). Click chip to refresh.${hintEn}`,
       fetchedAt: now,
     });
+    // The chip and the card call the account by the site's own name when there is one.
+    return label ? { ...snap, adapterName: label, shortName: label } : snap;
   },
 };

@@ -61,6 +61,8 @@ window.__ModuleLoader__.load({
       'pop.reset': '重置',
       'pop.expires': '到期',
       'pop.coverage': '覆盖范围',
+      'pop.peakActive': '高峰',
+      'pop.peakIdle': '非高峰',
       'pop.currentModel': '当前',
       'pop.previewBadge': '预览其他源',
       'pop.pinnedPrefix': '固定源',
@@ -260,6 +262,9 @@ window.__ModuleLoader__.load({
       'prov.extraPlaceholder': '例：{"userId": 12}',
       'prov.extraKeys': '可填的键',
       'prov.extraInvalid': '附加参数须是 JSON 对象，键在允许的名单内，值为字符串或数字',
+      'prov.aliasLabel': '显示名称（别名）',
+      'prov.aliasHint': '默认是「{name}」。保持默认则不保存；改成别的名字后，额度胶囊、悬浮卡片和下拉列表都显示别名。',
+      'prov.aliasHintNewapi': '不填别名时，默认取站点自己的系统名称。',
       'prov.source': '当前数据源',
       'prov.noSource': '未检测到凭据',
       'prov.keySaved': '已安全保存',
@@ -341,6 +346,8 @@ window.__ModuleLoader__.load({
       'pop.reset': 'Resets',
       'pop.expires': 'Expires',
       'pop.coverage': 'Coverage',
+      'pop.peakActive': 'Peak',
+      'pop.peakIdle': 'Off-peak',
       'pop.currentModel': 'Active',
       'pop.previewBadge': 'Previewing source',
       'pop.pinnedPrefix': 'Pinned',
@@ -538,6 +545,9 @@ window.__ModuleLoader__.load({
       'prov.extraPlaceholder': 'e.g. {"userId": 12}',
       'prov.extraKeys': 'Allowed keys',
       'prov.extraInvalid': 'Extra parameters must be a JSON object with allowed keys and string or number values',
+      'prov.aliasLabel': 'Display name (alias)',
+      'prov.aliasHint': 'Defaults to "{name}". Left as it is, nothing is saved; give it another name and the chip, the card and the dropdowns all show the alias.',
+      'prov.aliasHintNewapi': 'Without an alias the site\'s own system name is used.',
       'prov.source': 'Detected source',
       'prov.noSource': 'No credentials found',
       'prov.keySaved': 'Saved securely',
@@ -693,6 +703,9 @@ window.__ModuleLoader__.load({
       }
       return (name) => colors.get(String(name || '')) || modelColor(name);
     }
+
+    /** What an adapter is called in lists: the name typed under its `displayName`, else its own. */
+    const adapterLabel = (a) => (a?.override?.extra?.displayName ? String(a.override.extra.displayName) : a?.name) || '';
 
     function pad2(n) { return n < 10 ? `0${n}` : String(n); }
 
@@ -2049,6 +2062,18 @@ window.__ModuleLoader__.load({
               )
             : null,
 
+          // Peak-hour line: recomputed by the host on every read, from the provider's own rule.
+          snapshot?.peak
+            ? h('div', {
+                className: `dqs-peak-banner${snapshot.peak.active ? ' dqs-peak-on' : ''}`,
+                role: 'status',
+                title: zhFlag ? snapshot.peak.note : snapshot.peak.noteEn,
+              },
+                h('span', { className: 'dqs-peak-pill' }, snapshot.peak.active ? t('pop.peakActive') : t('pop.peakIdle')),
+                h('span', { className: 'dqs-auto-banner-text' }, zhFlag ? snapshot.peak.text : snapshot.peak.textEn),
+              )
+            : null,
+
           snapshot?.autoRedeemEvent
             ? h('div', {
                 className: `dqs-auto-event ${snapshot.autoRedeemEvent.ok ? 'dqs-tier-low' : 'dqs-tier-high'}`,
@@ -2258,7 +2283,23 @@ window.__ModuleLoader__.load({
               )
             : null,
 
+          // Details the adapter chose to show as one line each: a budget's reset, a key's expiry…
+          // A local-usage snapshot can carry them too: a billing add-on lends its lines to it.
+          (snapshot?.status === 'ok' || snapshot?.status === 'telemetry') && Array.isArray(snapshot.facts) && snapshot.facts.length > 0
+            ? h('div', { className: 'dqs-pop-grid dqs-pop-facts' },
+                snapshot.facts.map((f, i) => h(Fragment, { key: `${f.label}-${i}` },
+                  h('div', { className: 'dqs-pop-label' }, zhFlag ? f.label : (f.labelEn || f.label)),
+                  h('div', { className: 'dqs-pop-val' },
+                    h('span', { className: `${f.tone ? `dqs-tier-${f.tone} ` : ''}dqs-strong` }, zhFlag ? f.value : (f.valueEn ?? f.value)),
+                    f.sub ? h('span', { className: 'dqs-muted' }, ` ${zhFlag ? f.sub : (f.subEn ?? f.sub)}`) : null,
+                  ),
+                )),
+              )
+            : null,
+
+          // A snapshot made of detail lines alone (a billing add-on) is not an empty one.
           snapshot?.status === 'ok' && !isBalance && (!Array.isArray(snapshot.windows) || snapshot.windows.length === 0)
+            && !(Array.isArray(snapshot.facts) && snapshot.facts.length > 0)
             ? h('div', { className: 'dqs-pop-notice' }, t('pop.emptyWindows'))
             : null,
 
@@ -2361,7 +2402,7 @@ window.__ModuleLoader__.load({
             },
               h('option', { value: '' }, defaultSelectLabel),
               state.adapters.map((a) =>
-                h('option', { key: a.id, value: a.id }, `${a.name}${a.hasCredential ? ' ●' : ''}`),
+                h('option', { key: a.id, value: a.id }, `${adapterLabel(a)}${a.hasCredential ? ' ●' : ''}`),
               ),
             ),
             h('button', {
@@ -4368,6 +4409,7 @@ window.__ModuleLoader__.load({
       const [patternDrafts, setPatternDrafts] = React.useState({});
       const [extraDrafts, setExtraDrafts] = React.useState({});
       const [extraErrors, setExtraErrors] = React.useState({});
+      const [aliasDrafts, setAliasDrafts] = React.useState({});
       // Keys an adapter's `extra` settings accept; the host sends the list with the settings.
       const extraKeys = Array.isArray(state.extraKeys) ? state.extraKeys : [];
       const [testResults, setTestResults] = React.useState({});
@@ -4463,21 +4505,29 @@ window.__ModuleLoader__.load({
 
       // An adapter's `extra` settings, typed as one JSON object such as {"userId": 12}. The host
       // keeps only the keys it allows, so the list it sent with the settings is checked here first.
+      // The alias has a field of its own below, so it is not accepted here.
+      const jsonKeys = extraKeys.filter((k) => k !== 'displayName');
       const parseExtra = (adapter) => {
-        const raw = (extraDrafts[adapter.id] ?? (adapter.override?.extra ? JSON.stringify(adapter.override.extra) : '')).trim();
+        const stored = Object.fromEntries(Object.entries(adapter.override?.extra || {}).filter(([k]) => k !== 'displayName'));
+        const raw = (extraDrafts[adapter.id] ?? (Object.keys(stored).length > 0 ? JSON.stringify(stored) : '')).trim();
         if (!raw) return { extra: {} };
-        const invalid = () => ({ error: `${t('prov.extraInvalid')}（${t('prov.extraKeys')}：${extraKeys.join(', ')}）` });
+        const invalid = () => ({ error: `${t('prov.extraInvalid')}（${t('prov.extraKeys')}：${jsonKeys.join(', ')}）` });
         try {
           const parsed = JSON.parse(raw);
           if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return invalid();
           const entries = Object.entries(parsed);
-          const usable = entries.every(([k, v]) => extraKeys.includes(k) && (typeof v === 'string' || typeof v === 'number') && String(v).trim());
+          const usable = entries.every(([k, v]) => jsonKeys.includes(k) && (typeof v === 'string' || typeof v === 'number') && String(v).trim());
           if (!usable) return invalid();
           return { extra: Object.fromEntries(entries.map(([k, v]) => [k, String(v).trim()])) };
         } catch {
           return invalid();
         }
       };
+
+      // The alias field starts out holding the adapter's own name. Left as it is, nothing is
+      // stored and the adapter keeps answering to its name (or, for NewAPI, to its site's name).
+      const aliasOf = (adapter) => (aliasDrafts[adapter.id] ?? (adapter.override?.extra?.displayName ?? adapter.name) ?? '')
+        .replace(/\s+/g, ' ').trim();
 
       const saveProviderOverride = async (adapter) => {
         const nextOverrides = { ...(settings.providerOverrides || {}) };
@@ -4490,10 +4540,14 @@ window.__ModuleLoader__.load({
           return;
         }
         setExtraErrors((prev) => ({ ...prev, [adapter.id]: '' }));
+        const alias = aliasOf(adapter);
+        const extra = { ...parsedExtra.extra };
+        if (alias && alias !== adapter.name) extra.displayName = alias.slice(0, 40);
+        else delete extra.displayName;
         const entry = { ...(nextOverrides[adapter.id] || {}) };
         if (baseUrl) entry.baseUrl = baseUrl; else delete entry.baseUrl;
         if (modelPatterns.length) entry.modelPatterns = modelPatterns; else delete entry.modelPatterns;
-        if (Object.keys(parsedExtra.extra).length > 0) entry.extra = parsedExtra.extra; else delete entry.extra;
+        if (Object.keys(extra).length > 0) entry.extra = extra; else delete entry.extra;
         if (Object.keys(entry).length > 0) nextOverrides[adapter.id] = entry;
         else delete nextOverrides[adapter.id];
         await savePatch({ providerOverrides: nextOverrides });
@@ -5032,7 +5086,7 @@ window.__ModuleLoader__.load({
                             onChange: (e) => { void savePatch({ pinnedAdapterId: e.currentTarget.value }); },
                           },
                             h('option', { value: '' }, '—'),
-                            state.adapters.map((a) => h('option', { key: a.id, value: a.id }, a.name)),
+                            state.adapters.map((a) => h('option', { key: a.id, value: a.id }, adapterLabel(a))),
                           ),
                         )
                       : null,
@@ -5072,13 +5126,27 @@ window.__ModuleLoader__.load({
                           h('div', { className: 'dqs-prov-head' },
                             h('div', { className: 'dqs-prov-meta' },
                               h('div', { className: 'dqs-prov-title-row' },
-                                h('span', { className: 'dqs-prov-name' }, a.name),
+                                h('span', { className: 'dqs-prov-name' },
+                                  a.override?.extra?.displayName
+                                    ? h(Fragment, null,
+                                        a.override.extra.displayName,
+                                        h('span', { className: 'dqs-muted', title: a.name }, `（${a.name}）`),
+                                      )
+                                    : a.name,
+                                ),
                                 h('span', { className: `dqs-badge dqs-badge-${a.tier}` }, tierText),
                                 a.hasCredential
                                   ? h('span', { className: 'dqs-badge dqs-badge-ready' }, zhFlag ? '已就绪' : 'Ready')
                                   : null,
                               ),
                               h('div', { className: 'dqs-hint' }, zhFlag ? a.description : a.descriptionEn),
+                              a.billingAddon
+                                ? h('div', { className: 'dqs-hint' },
+                                    zhFlag
+                                      ? '填入密钥后，对应供应商的额度卡片会自动追加这些账单明细；也可在「跟随模型」下拉里单独查看。'
+                                      : 'Once the key is set, these lines are added to the matching providers; the follow-model dropdown shows them on their own.',
+                                  )
+                                : null,
                               h('div', { className: 'dqs-prov-src' },
                                 `${t('prov.source')}: `,
                                 h('code', null, a.detectedSource || t('prov.noSource')),
@@ -5172,6 +5240,20 @@ window.__ModuleLoader__.load({
                                             )
                                           : null)),
                                 h('div', { className: 'dqs-field' },
+                                  h('label', { className: 'dqs-field-label' }, t('prov.aliasLabel')),
+                                  h('input', {
+                                    type: 'text',
+                                    className: 'dqs-input',
+                                    'data-dqs-alias': a.id,
+                                    value: aliasDrafts[a.id] ?? (a.override?.extra?.displayName ?? a.name),
+                                    placeholder: a.name,
+                                    onChange: (e) => setAliasDrafts((p) => ({ ...p, [a.id]: e.currentTarget.value })),
+                                  }),
+                                  h('div', { className: 'dqs-hint' },
+                                    `${t('prov.aliasHint', { name: a.name })}${a.id === 'newapi' ? ` ${t('prov.aliasHintNewapi')}` : ''}`,
+                                  ),
+                                ),
+                                h('div', { className: 'dqs-field' },
                                   h('label', { className: 'dqs-field-label' }, t('prov.baseUrlLabel')),
                                   h('input', {
                                     type: 'text',
@@ -5207,7 +5289,7 @@ window.__ModuleLoader__.load({
                                   h('div', {
                                     className: 'dqs-hint',
                                     style: extraErrors[a.id] ? { color: 'var(--dsw-alias-state-error-primary)' } : undefined,
-                                  }, extraErrors[a.id] || `${t('prov.extraKeys')}：${extraKeys.join(', ')}`),
+                                  }, extraErrors[a.id] || `${t('prov.extraKeys')}：${jsonKeys.join(', ')}`),
                                 ),
                                 h('div', { className: 'dqs-drawer-actions' },
                                   h('button', {
@@ -5641,6 +5723,19 @@ window.__ModuleLoader__.load({
   background:var(--dsw-alias-interactive-bg-hover);font-size:11.5px;line-height:1.4;
 }
 .dqs-auto-banner-text{color:var(--dsw-alias-label-secondary)}
+.dqs-peak-banner{
+  display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+  margin-bottom:10px;padding:6px 9px;border-radius:9px;
+  background:var(--dsw-alias-interactive-bg-hover);font-size:11.5px;line-height:1.4;
+}
+.dqs-peak-on{background:var(--dsw-alias-state-warn-tertiary,var(--dsw-alias-interactive-bg-hover))}
+.dqs-peak-pill{
+  flex:none;display:inline-flex;align-items:center;padding:2px 7px;border-radius:999px;
+  border:1px solid currentColor;font-size:10.5px;line-height:1.2;font-weight:600;
+  color:var(--dsw-alias-state-success-primary);
+}
+.dqs-peak-on .dqs-peak-pill{color:var(--dsw-alias-state-warn-primary)}
+.dqs-pop-facts .dqs-pop-val{font-size:12px}
 .dqs-auto-event{
   margin-bottom:8px;padding:5px 8px;border-radius:7px;font-size:11.5px;
   background:var(--dsw-alias-interactive-bg-hover);
