@@ -35,6 +35,7 @@ import {
   parseProxyBypass,
   quotaTraceStorage,
   registerTraceSecret,
+  siteBaseOf,
 } from './types.js';
 import { resolveDropinAdaptersDir } from '../settings.js';
 
@@ -322,7 +323,18 @@ export class QuotaRegistryService {
     // 5. Inspect live DSH provider profile (from DSH "Settings → Models → Add model provider")
     const dshProfile = rawProviderId && this.getDshProviderProfile ? this.getDshProviderProfile(rawProviderId) : null;
     if (dshProfile) {
-      // 5a. If custom baseURL points to a known official balance/quota host (e.g. openrouter.ai / siliconflow),
+      // 5a. A site the user registered as an adapter's own Base URL comes first. The NewAPI balance
+      //     adapter, for example, takes over every provider served by the NewAPI site it points at,
+      //     whatever that provider is called.
+      for (const candidate of enabled) {
+        if (!candidate.matchesConfiguredHost) continue;
+        const registered = siteBaseOf(settings.providerOverrides?.[candidate.id]?.baseUrl);
+        if (registered && registered === siteBaseOf(dshProfile.baseURL)) {
+          return { adapter: candidate, matchScore: 103, matchReason: 'configured-host-match' };
+        }
+      }
+
+      // 5b. If custom baseURL points to a known official balance/quota host (e.g. openrouter.ai / siliconflow),
       //     route straight to that official adapter!
       const hostOfficialId = officialAdapterIdForHost(extractHostname(dshProfile.baseURL));
       if (hostOfficialId) {
@@ -330,7 +342,7 @@ export class QuotaRegistryService {
         if (hit) return { adapter: hit, matchScore: 102, matchReason: 'dsh-host-match' };
       }
 
-      // 5b. If this is a hand-declared Custom Model API (openai-completions / openai-responses /
+      // 5c. If this is a hand-declared Custom Model API (openai-completions / openai-responses /
       //     anthropic-messages / google-generative-ai) OR a Third-Party Provider with a custom relay baseURL,
       //     route directly to its DSH dynamic adapter (never leaking relay keys to official vendor domains!)
       if (isCustomRelayProfile(dshProfile)) {
@@ -899,6 +911,7 @@ export class QuotaRegistryService {
         defaultEnvRefs: adapter.defaultEnvRefs || [],
         setupHintZh: adapter.setupHintZh || '',
         setupHintEn: adapter.setupHintEn || '',
+        extraHint: adapter.extraHint || '',
         detectedSource: sourceInfo ? sourceInfo.source : null,
         hasCredential: Boolean(sourceInfo),
         supportsAutoRedeem: typeof adapter.redeemResetCard === 'function',

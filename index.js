@@ -12,7 +12,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { PLUGIN_ID, SettingsStore } from './src/host/settings.js';
+import { ALLOWED_EXTRA_KEYS, PLUGIN_ID, SettingsStore } from './src/host/settings.js';
 import { ZCodeCredentialReader } from './src/host/zcode-decrypt.js';
 import { QuotaRegistryService } from './src/host/adapters/registry.js';
 import { canonicalDshProviderId } from './src/host/adapters/dsh-dynamic.js';
@@ -890,7 +890,7 @@ export function apply(ctx, config = {}) {
           }
 
           if (method === 'GET' && subPath === '/settings') {
-            sendJson(res, 200, { ok: true, settings: service.getSettings(), defaultModel: getDefaultModel() });
+            sendJson(res, 200, { ok: true, settings: service.getSettings(), defaultModel: getDefaultModel(), extraKeys: [...ALLOWED_EXTRA_KEYS] });
             return;
           }
 

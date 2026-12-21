@@ -15,7 +15,8 @@ import { antigravityAdapter, resetTokenCache } from '../src/host/adapters/antigr
 import { scrubText } from '../src/host/issue-report.js';
 import { SessionAnalyticsService } from '../src/host/analytics.js';
 import { apply as applyHost } from '../index.js';
-import { quotaError } from '../src/host/adapters/types.js';
+import { fetchJson, quotaError, siteBaseOf } from '../src/host/adapters/types.js';
+import { explainNewApiRejection, newApiAdapter, newApiQuotaUnits } from '../src/host/adapters/newapi.js';
 
 async function makeTempDir(prefix) {
   return fs.mkdtemp(path.join(os.tmpdir(), prefix));
@@ -875,4 +876,170 @@ test('Both charts fit their card however dense they are, and long tool names are
   assert.doesNotMatch(client, /\.dqs-daily-bars\{[^}]*overflow-x/, 'the daily chart does not start scrolling');
   assert.match(client, /\.dqs-tool-name\{\s*flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;/, 'a long tool name is cut with an ellipsis');
   assert.match(client, /className: 'dqs-tool-name', title: item\.name \}/, 'the full tool name stays available as a tooltip');
+});
+
+const apiRes = (body, status = 200) => ({ ok: status >= 200 && status < 300, status, headers: new Headers(), text: async () => JSON.stringify(body) });
+
+test('NewAPI adapter reads the account balance with a personal access token', async () => {
+  const calls = [];
+  const runtime = {
+    settings: { providerOverrides: { newapi: { baseUrl: 'https://relay.example/v1', extra: { userId: '12' } } } },
+    env: { NEWAPI_ACCESS_TOKEN: 'pat-example' },
+    fetchImpl: async (url, init) => {
+      calls.push({ url: String(url), headers: init.headers });
+      return String(url).endsWith('/api/user/self')
+        ? apiRes({ success: true, message: '', data: { id: 12, username: 'alice', display_name: 'Alice', group: 'vip', quota: 6_170_000, used_quota: 2_500_000, request_count: 4321 } })
+        : apiRes({ success: true, data: { quota_per_unit: 500_000 } });
+    },
+    getDshProviderProfile: () => ({ provider: 'my-relay', baseURL: 'https://other.example/v1' }),
+  };
+  const source = await newApiAdapter.resolveSource(runtime, { matchCtx: { providerId: 'my-relay' } });
+  assert.equal(source.baseUrl, 'https://relay.example', "the site registered for the adapter wins over the selected model's, without /v1");
+  assert.equal(source.userId, '12');
+  assert.equal(source.source, 'env (NEWAPI_ACCESS_TOKEN)');
+  const snap = await newApiAdapter.fetch(runtime, source, {});
+  const self = calls.find((c) => c.url.endsWith('/api/user/self'));
+  assert.equal(self.url, 'https://relay.example/api/user/self');
+  assert.equal(self.headers.authorization, 'Bearer pat-example');
+  assert.equal(self.headers['new-api-user'], '12');
+  assert.equal(snap.status, 'ok');
+  assert.equal(snap.kind, 'balance');
+  assert.equal(snap.adapterName, 'NewAPI');
+  assert.deepEqual(snap.balance, { amount: 12.34, currency: 'USD', parts: [] });
+  for (const part of ['Alice', '分组 vip', '已用 $5.00', '请求 4321 次']) assert.ok(snap.coverage.includes(part), `coverage mentions ${part}`);
+  for (const part of ['Alice', 'group vip', 'used $5.00', '4321 requests']) assert.ok(snap.coverageEn.includes(part), `English coverage mentions ${part}`);
+});
+
+test('NewAPI adapter falls back to the site serving the selected model and sends no user id header when none is set', async () => {
+  const calls = [];
+  const runtime = {
+    settings: {},
+    env: { NEWAPI_ACCESS_TOKEN: 'pat' },
+    getDshProviderProfile: (id) => (id === 'my-relay' ? { provider: 'my-relay', baseURL: 'https://relay.example/v1/' } : null),
+    fetchImpl: async (url, init) => {
+      calls.push({ url: String(url), headers: init.headers });
+      return String(url).endsWith('/api/status')
+        ? apiRes({ message: 'boom' }, 500) // the public status endpoint is optional
+        : apiRes({ success: true, data: { username: 'bob', quota: 250_000 } });
+    },
+  };
+  const source = await newApiAdapter.resolveSource(runtime, { matchCtx: { providerId: 'my-relay' } });
+  assert.equal(source.baseUrl, 'https://relay.example');
+  assert.equal(source.userId, '');
+  const snap = await newApiAdapter.fetch(runtime, source, {});
+  assert.equal('new-api-user' in calls[0].headers, false);
+  assert.deepEqual(snap.balance, { amount: 0.5, currency: 'USD', parts: [] });
+  assert.equal(snap.coverage, 'NewAPI 账户余额 · bob', 'nothing is invented about used quota or requests the site did not send');
+});
+
+test('NewAPI adapter reports what is missing instead of failing', async () => {
+  assert.equal(await newApiAdapter.resolveSource({ settings: {}, env: {}, getDshProviderProfile: () => null }, { matchCtx: {} }), null, 'without a credential the registry shows its own not-configured hint');
+  const runtime = { settings: {}, env: { NEWAPI_ACCESS_TOKEN: 'pat' }, getDshProviderProfile: () => null };
+  const source = await newApiAdapter.resolveSource(runtime, { matchCtx: { providerId: 'x' } });
+  const snap = await newApiAdapter.fetch(runtime, source, {});
+  assert.equal(snap.status, 'unconfigured');
+  assert.match(snap.statusMessage, /Base URL/);
+  const odd = await newApiAdapter.resolveSource(
+    { settings: { providerOverrides: { newapi: { baseUrl: 'https://relay.example', extra: { userId: 'abc' } } } }, env: { NEWAPI_ACCESS_TOKEN: 'pat' } },
+    { matchCtx: {} },
+  );
+  assert.equal(odd.userId, '', 'a user id that is not a number is dropped');
+});
+
+test('NewAPI adapter explains the ways /api/user/self rejects a request', async () => {
+  const run = async (reply, extra) => {
+    const runtime = {
+      settings: { providerOverrides: { newapi: { baseUrl: 'https://relay.example', extra } } },
+      env: { NEWAPI_ACCESS_TOKEN: 'pat' },
+      fetchImpl: async (url) => (String(url).endsWith('/api/user/self') ? reply : apiRes({}, 500)),
+    };
+    return newApiAdapter.fetch(runtime, await newApiAdapter.resolveSource(runtime, { matchCtx: {} }), {});
+  };
+  // v0.8 / v0.9 releases: HTTP 401 when the New-Api-User header is absent or names another user.
+  let snap = await run(apiRes({ success: false, message: '无权进行此操作，未提供 New-Api-User' }, 401), {});
+  assert.equal(snap.status, 'unconfigured');
+  assert.match(snap.statusMessage, /用户 ID/);
+  snap = await run(apiRes({ success: false, message: '无权进行此操作，New-Api-User 与登录用户不匹配' }, 401), { userId: '13' });
+  assert.equal(snap.status, 'auth_failed');
+  assert.match(snap.statusMessage, /不属于同一个用户/);
+  // Through v0.9 an unknown token is answered with HTTP 200 and success: false.
+  snap = await run(apiRes({ success: false, message: '无权进行此操作，access token 无效' }), {});
+  assert.equal(snap.status, 'auth_failed');
+  assert.match(snap.statusMessage, /访问令牌无效/);
+  assert.match(snap.statusMessageEn, /invalid or expired/);
+  assert.equal(explainNewApiRejection('something else entirely'), null, 'an unknown rejection is left to the registry');
+  await assert.rejects(() => run(apiRes({ success: false, message: '数据库故障' }), {}), /数据库故障/);
+  await assert.rejects(() => run(apiRes({ success: true, data: { username: 'alice' } }), {}), /missing the user quota/);
+});
+
+test("NewAPI amounts follow the site's own unit and currency settings", () => {
+  assert.deepEqual(newApiQuotaUnits(null), { perUnit: 500_000, rate: 1, currency: 'USD' });
+  assert.deepEqual(newApiQuotaUnits({ quota_per_unit: 1000 }), { perUnit: 1000, rate: 1, currency: 'USD' });
+  assert.deepEqual(newApiQuotaUnits({ quota_display_type: 'CNY', usd_exchange_rate: 7.2 }), { perUnit: 500_000, rate: 7.2, currency: 'CNY' });
+  assert.deepEqual(newApiQuotaUnits({ currency: 'eur' }), { perUnit: 500_000, rate: 1, currency: 'EUR' });
+  assert.deepEqual(newApiQuotaUnits({ display_in_currency: false }), { perUnit: 1, rate: 1, currency: 'QUOTA' });
+  assert.equal(siteBaseOf('https://relay.example/v1'), 'https://relay.example');
+  assert.equal(siteBaseOf('https://relay.example/v1/'), 'https://relay.example');
+  assert.equal(siteBaseOf('https://relay.example'), 'https://relay.example');
+  assert.equal(siteBaseOf('https://host/newapi/v1'), 'https://host/newapi');
+  assert.equal(siteBaseOf('ftp://relay.example'), '');
+  assert.equal(siteBaseOf('not a url'), '');
+});
+
+test("fetchJson carries the service's own message on a failed request and masks key-like runs in it", async () => {
+  await assert.rejects(
+    () => fetchJson('https://relay.example/api/user/self', { fetchImpl: async () => apiRes({ success: false, message: 'access token 无效 sk-abcdefghijklmnopqrstuvwxyz0123456789' }, 401) }),
+    (err) => err.quotaCode === 'auth_failed' && err.serverMessage === 'access token 无效 …',
+  );
+  await assert.rejects(
+    () => fetchJson('https://relay.example/api/user/self', { fetchImpl: async () => apiRes({ error: { message: 'too many requests' } }, 429) }),
+    (err) => err.quotaCode === 'rate_limited' && err.serverMessage === 'too many requests',
+  );
+  await assert.rejects(
+    () => fetchJson('https://relay.example/x', { fetchImpl: async () => ({ ok: false, status: 502, headers: new Headers(), text: async () => '<html>bad gateway</html>' }) }),
+    (err) => err.quotaCode === 'network_error' && err.serverMessage === undefined,
+  );
+  assert.deepEqual(await fetchJson('https://relay.example/ok', { fetchImpl: async () => apiRes({ success: true }) }), { success: true });
+});
+
+test('A provider served by the site registered for the NewAPI adapter is routed to it, whatever it is called', async () => {
+  const dir = await makeTempDir('dqs-newapi-route-');
+  try {
+    const store = new SettingsStore({ filePath: path.join(dir, 'settings.json') });
+    await store.update({ providerOverrides: { newapi: { baseUrl: 'https://relay.example', extra: { userId: '12' } } } });
+    const profiles = {
+      'my-relay': { provider: 'my-relay', baseURL: 'https://relay.example/v1' },
+      'other-relay': { provider: 'other-relay', baseURL: 'https://elsewhere.example/v1' },
+    };
+    const reg = new QuotaRegistryService({ settingsStore: store, env: {}, getDshProviderProfile: (id) => profiles[id] || null });
+    const hit = reg.resolveAdapter({ provider: 'my-relay', model: 'gpt-4o' });
+    assert.equal(hit.matchReason, 'configured-host-match');
+    assert.equal(hit.adapter.id, 'newapi');
+    const miss = reg.resolveAdapter({ provider: 'other-relay', model: 'gpt-4o' });
+    assert.notEqual(miss.matchReason, 'configured-host-match');
+    assert.notEqual(miss.adapter?.id, 'newapi');
+    const listed = (await reg.listAdapters()).adapters.find((a) => a.id === 'newapi');
+    assert.equal(listed.extraHint, '{"userId": 12}');
+    // By provider name it needs no registered site at all.
+    const named = new QuotaRegistryService({ settingsStore: new SettingsStore({ filePath: path.join(dir, 'b.json') }), env: {}, getDshProviderProfile: () => null });
+    assert.equal(named.resolveAdapter({ provider: 'newapi-main', model: 'x' }).adapter.id, 'newapi');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("normalizeSettings keeps userId in a provider override's extra and drops unknown keys", () => {
+  const s = normalizeSettings({ providerOverrides: { newapi: { baseUrl: 'https://relay.example', extra: { userId: '12', notAllowed: 'x' } } } });
+  assert.deepEqual(s.providerOverrides.newapi.extra, { userId: '12' });
+});
+
+test("The provider drawer has a field for an adapter's extra parameters, checked against the host's list", async () => {
+  const client = await fs.readFile(new URL('../client.js', import.meta.url), 'utf8');
+  for (const key of ['prov.extraLabel', 'prov.extraPlaceholder', 'prov.extraKeys', 'prov.extraInvalid']) {
+    assert.equal((client.match(new RegExp(`'${key.replaceAll('.', '\\.')}':`, 'g')) || []).length, 2, `${key} exists in both dictionaries`);
+  }
+  assert.match(client, /t\('prov\.extraLabel'\)/, 'the drawer renders the field');
+  assert.match(client, /placeholder: a\.extraHint \|\| t\('prov\.extraPlaceholder'\)/, 'the example comes from the adapter');
+  assert.match(client, /extraKeys\.includes\(k\)/, 'keys are checked against the list the host sent');
+  assert.match(client, /extraKeys: Array\.isArray\(res\.extraKeys\) && res\.extraKeys\.length \? res\.extraKeys : prev\.extraKeys/, 'the list is read with the settings');
 });

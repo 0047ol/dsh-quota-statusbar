@@ -207,6 +207,21 @@ export function sha16(value) {
   return crypto.createHash('sha256').update(String(value ?? '')).digest('hex').slice(0, 16);
 }
 
+/**
+ * Scheme, host and path prefix of an http(s) URL, without a trailing `/v1` relay segment, so
+ * that `https://site` and `https://site/v1` name the same site. Empty for anything else.
+ */
+export function siteBaseOf(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || '').trim());
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    const path = u.pathname.replace(/\/+$/, '').replace(/\/v1$/, '');
+    return `${u.protocol}//${u.host}${path === '/v1' ? '' : path}`;
+  } catch {
+    return '';
+  }
+}
+
 export function clampPct(x) {
   const n = Number(x);
   if (!Number.isFinite(n)) return 0;
@@ -395,6 +410,26 @@ async function peekResponsePreview(res) {
 
 const MAX_TRACE_ENTRIES = 12;
 
+/**
+ * The human-readable message of a failed API response (`message`, `error.message` or `msg`),
+ * for adapters that explain a rejection in the service's own terms. Runs of key-like
+ * characters are masked: a service may echo part of the credential it rejected.
+ */
+function extractServerMessage(text) {
+  if (!text) return {};
+  let msg = '';
+  try {
+    const parsed = JSON.parse(text);
+    const candidate = parsed?.message ?? parsed?.error?.message ?? parsed?.msg ?? parsed?.error;
+    if (typeof candidate === 'string') msg = candidate;
+  } catch {
+    // A body cut at the preview limit is no longer valid JSON; its first message is still readable.
+    msg = /"(?:message|msg)"\s*:\s*"([^"]{1,200})"/.exec(text)?.[1] || '';
+  }
+  msg = msg.replace(/\s+/g, ' ').replace(/[A-Za-z0-9_\-=.]{24,}/g, '…').trim().slice(0, 160);
+  return msg ? { serverMessage: msg } : {};
+}
+
 function pushTrace(scope, entry) {
   if (scope.entries.length < MAX_TRACE_ENTRIES) scope.entries.push(entry);
 }
@@ -418,7 +453,7 @@ export async function fetchJson(url, options = {}) {
       ...options,
       hooks: {
         onStatus: (status) => { httpStatus = status; },
-        onPreview: async (res) => { preview = await peekResponsePreview(res); },
+        onPreviewText: (text) => { preview = String(text).slice(0, 4096); },
         onText: (text) => { preview = String(text).slice(0, 4096); },
       },
     });
@@ -475,20 +510,26 @@ async function fetchJsonInner(url, {
     });
 
     if (hooks.onStatus) hooks.onStatus(res.status);
-    // Diagnostic body preview for failed responses (never throws, at most 2 KiB).
-    if (!res.ok && hooks.onPreview) await hooks.onPreview(res);
+    // Text of a failed response (best-effort, at most 2 KiB): it goes to the diagnostic trace
+    // and, when it carries an API message, to the error so an adapter can explain the cause.
+    const failedText = res.ok ? '' : await peekResponsePreview(res);
+    if (failedText && hooks.onPreviewText) {
+      try { await hooks.onPreviewText(failedText); } catch {}
+    }
+    const failed = extractServerMessage(failedText);
     if (res.status === 401 || res.status === 403) {
-      throw quotaError('auth_failed', `HTTP ${res.status}`, { httpStatus: res.status });
+      throw quotaError('auth_failed', `HTTP ${res.status}`, { httpStatus: res.status, ...failed });
     }
     if (res.status === 429) {
       const retryAfter = res.headers?.get?.('retry-after');
       throw quotaError('rate_limited', 'HTTP 429 rate limited', {
         httpStatus: 429,
         retryAfterSec: toNumber(retryAfter),
+        ...failed,
       });
     }
     if (!res.ok) {
-      throw quotaError('network_error', `HTTP ${res.status}`, { httpStatus: res.status });
+      throw quotaError('network_error', `HTTP ${res.status}`, { httpStatus: res.status, ...failed });
     }
 
     // Stream-cap response size before buffering full body into memory

@@ -38,7 +38,7 @@ A DeepSeek Harness (DSH) plugin that shows the remaining quota of the selected m
 
 **需要填写什么**
 - 大多数供应商**不需要额外配置**：在 DSH「设置 → 模型」添加模型供应商并填入 API Key 后，插件自动复用同一份凭据；DeepSeek 账号登录以及 ZCode / Codex / Claude / Antigravity 的本机登录也会被自动识别。
-- 只想测试某一家而不加进模型列表时，在「设置 → 插件 → 用量额度与综合状态栏」的对应供应商卡片里填入凭据（凭据名以 `QUOTA_` 开头，保存在 DSH 凭据库，不写入插件设置文件）并点「测试」。可选项：MiniMax 按量余额的 Admin Key、Grok 的 Management Key + team_id、HTTP 代理。
+- 只想测试某一家而不加进模型列表时，在「设置 → 插件 → 用量额度与综合状态栏」的对应供应商卡片里填入凭据（凭据名以 `QUOTA_` 开头，保存在 DSH 凭据库，不写入插件设置文件）并点「测试」。可选项：MiniMax 按量余额的 Admin Key、Grok 的 Management Key + team_id、HTTP 代理。个别适配器的附加参数（NewAPI 的用户 ID、Codex 的 `accountId`、Grok 的 `team_id`、OpenCode 的 `orgId`）在该适配器「配置」的「附加参数」里以 JSON 填写，例如 `{"userId": 12}`。
 
 **读取哪些文件**（均为只读）
 - DSH 凭据库中的供应商 Key，以及 DSH 会话日志 `$DSH_HOME/sessions/*/*/session.v*.jsonl.zstd`（用于 Token、首字延迟与速度统计）。
@@ -80,6 +80,7 @@ A DeepSeek Harness (DSH) plugin that shows the remaining quota of the selected m
      - **Kimi (`kimi`)** — Kimi Code 订阅窗口，自动回落 Moonshot PAYG 余额
      - **GitHub Copilot (`copilot`)** — 月度高级请求额度与余量
      - **Antigravity (`antigravity`)** — 只读系统钥匙串中的登录令牌（或 Antigravity 运行时的本地接口），显示 Gemini 与 Claude/GPT 两组模型的 5 小时 / 周窗口
+     - **NewAPI 用户余额 (`newapi`)** — 用个人访问令牌（「个人设置 → 系统访问令牌」）读取 `/api/user/self`，显示账户的剩余额度、已用额度、分组与请求数。站点地址取该适配器的 Base URL，留空则取当前模型供应商的地址，因此无论中转供应商在 DSH 里叫什么都会自动匹配。v0.8 / v0.9 站点还要求请求头 `New-Api-User`，需在「附加参数」里填 `{"userId": <用户 ID>}`，缺失或不匹配时插件会明确提示。按官方源码（v0.8.0、v0.9.0 与当前开发分支）实现，尚未在真实站点实测。
      - **Gemini (`gemini`)** / **Grok (`grok`)** / **Oh My Pi (`oh-my-pi`)** / **WorkBuddy (`workbuddy`)** — Gemini Code Assist 按模型的额度桶；Grok 在配置 Management Key + team_id 后读取官方账务；Oh My Pi 通过官方 `omp usage --json`；WorkBuddy 读取本机消费记录。均支持自定义端点、脚本覆写与零代码 HTTP 拓展
    - **缺 Key 明确提示**：拉取额度前会先检查对应凭据；未配置时胶囊显示「待配置」，浮层会直接列出需要填写的 `QUOTA_*` 凭据名、可用的环境变量名以及该厂家的获取方式（例如 `未配置 MiniMax 凭据（凭据名 QUOTA_MINIMAX_API_KEY），或设置环境变量 $MINIMAX_API_KEY / $MINIMAX_CODING_API_KEY…`）。
    - **重置卡 / 重置券统一展示**：ZCode 重置卡、Codex 重置券（含每张的到期时间）、Claude 限额重置（Limit resets 与每周会话重置）在胶囊与悬浮卡片中统一显示可用张数、类型与最早到期时间。ZCode 与 Codex 的卡片可在浮层里经二次确认后手动使用，也可配置默认关闭的自动使用规则，边界与保护措施见上方「重置卡核销」。
@@ -116,6 +117,7 @@ A DeepSeek Harness (DSH) plugin that shows the remaining quota of the selected m
 | Oh My Pi (`oh-my-pi`) | ✅ 官方 `omp usage --json` 中已登录供应商的额度窗口（该 JSON 结构未公开，解析尽量宽容；识别不了时会列出返回的字段名） | ✅ | 安装并登录 omp |
 | WorkBuddy (`workbuddy`) | ℹ️ 官方无余额接口；读取本机 `workbuddy.db` 的累计积分与请求消耗，剩余积分需在应用内查看 | ✅ | 自动检测 `~/.workbuddy` |
 | NewAPI / OneAPI / Sub2API / CPA (`custom:*` 与 DSH 自定义 API) | ✅ 内置 `newapi`（`/api/usage/token` + OpenAI 账单回落）、`sub2api`（`/v1/usage`）、`cpa`（`/quota/credentials` + `/v0/management/usage`）与 `auto` 自动探测 | ✅ | 直接复用 DSH「设置 → 模型」的 Base URL 与 API Key，或在拓展页手动配置 |
+| NewAPI 用户余额 (`newapi`) | ✅ 个人访问令牌读取 `/api/user/self` 的账户剩余额度、已用额度与请求数（按官方源码实现，未在真实站点实测；v0.8 / v0.9 站点需另填用户 ID） | — | `QUOTA_NEWAPI_ACCESS_TOKEN` 或 `NEWAPI_ACCESS_TOKEN`；站点地址取该适配器的 Base URL，留空则取当前模型供应商的地址 |
 | 其余全部 DSH 第三方提供商（共 42 家：Groq / Mistral / Together / Fireworks / Cerebras / Bedrock / Azure / Vertex / NVIDIA / HuggingFace / Cloudflare / Vercel AI Gateway / Qwen Token Plan / Xiaomi MiMo / OpenAI / Anthropic API Key 等） | 🔄 自动同步 DSH 凭据与地址：若指向中转站自动探测余额；纯推理官方站展示本机 DSH 实时用量（`telemetry` 态） | ✅ | 自动复用 DSH「设置 → 模型」中对应的 `apiKeyEnv` |
 | 全部 4 种 DSH 自定义模型 API 协议（`openai-completions`、`openai-responses`、`anthropic-messages`、`google-generative-ai`） | ✅ 自动复用 DSH Base URL 与 Key 探测中转余额；纯推理网关展示协议标识与本机 DSH 实时用量 | ✅ | 自动复用 DSH「设置 → 模型」配置，零重复填 Key |
 | Codex (`codex`) | ✅ ChatGPT 速率窗口（Free 月度 / Plus 5h+周 / Pro 单周）+ **重置券**张数与到期时间，可手动或按规则自动使用（需可达 `chatgpt.com`） | ✅ | `~/.codex/auth.json` 或 `QUOTA_CODEX_OAUTH_TOKEN` |

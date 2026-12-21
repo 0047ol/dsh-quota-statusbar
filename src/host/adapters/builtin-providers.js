@@ -33,6 +33,7 @@ import {
 } from './types.js';
 import { antigravityAdapter } from './antigravity.js';
 import { ohMyPiAdapter, workbuddyAdapter } from './local-tools.js';
+import { newApiAdapter } from './newapi.js';
 
 /**
  * Local DSH usage block shared by adapters that have no public quota API (API-key
@@ -478,6 +479,7 @@ export const codexAdapter = {
   tier: 'beta',
   credentialRef: 'QUOTA_CODEX_OAUTH_TOKEN',
   defaultEnvRefs: ['CODEX_OAUTH_TOKEN', 'CHATGPT_ACCESS_TOKEN'],
+  extraHint: '{"accountId": "<ChatGPT account id>"}',
   description: 'OpenAI Codex / ChatGPT Plus·Pro·Team 动态窗口额度（自动区分 Plus 5h+周 / Pro 单周等，读取 ~/.codex/auth.json）',
   descriptionEn: 'OpenAI Codex / ChatGPT Plus/Pro/Team dynamic windows (distinguishes Plus 5h+7d vs Pro 7d-only via ~/.codex/auth.json)',
   setupHintZh: '可先运行 codex login，插件会自动读取 ~/.codex/auth.json 并识别 Plus/Pro/Team 等级。',
@@ -1790,6 +1792,7 @@ export const geminiAdapter = {
   tier: 'extensible',
   credentialRef: 'QUOTA_GEMINI_OAUTH_TOKEN',
   defaultEnvRefs: ['GEMINI_OAUTH_TOKEN', 'GEMINI_API_KEY', 'GOOGLE_API_KEY'],
+  extraHint: '{"projectId": "<Google Cloud project>"}',
   description: 'Google Gemini / Gemini CLI 额度（支持 OAuth 端点或自定义额度网关拓展）',
   descriptionEn: 'Google Gemini / Gemini CLI quota (OAuth Code Assist or custom endpoint extension)',
   setupHintZh: 'Gemini API Key 无公开余额接口；请登录 Gemini CLI（读取 ~/.gemini/oauth_creds.json）或填写自定义额度端点。',
@@ -1966,6 +1969,7 @@ export const grokAdapter = {
   tier: 'extensible',
   credentialRef: 'QUOTA_GROK_API_KEY',
   defaultEnvRefs: ['XAI_MANAGEMENT_API_KEY', 'XAI_API_KEY', 'GROK_API_KEY'],
+  extraHint: '{"teamId": "<xAI team id>"}',
   description: 'xAI Grok 余额适配器：配置 Management Key + team_id 时读取官方 Management API 账务，推理 Key 展示本机用量',
   descriptionEn: 'xAI Grok balance/quota adapter (supports custom endpoint or drop-in script)',
   setupHintZh: 'xAI 推理 Key 无公开余额接口；如需余额请配置 Management Key（QUOTA_GROK_MANAGEMENT_KEY / XAI_MANAGEMENT_API_KEY）与 team_id（覆盖项 extra.teamId 或 XAI_TEAM_ID）。',
@@ -2390,6 +2394,7 @@ export const opencodeAdapter = {
   tier: 'beta',
   credentialRef: 'QUOTA_OPENCODE_API_KEY',
   defaultEnvRefs: ['OPENCODE_API_KEY'],
+  extraHint: '{"orgId": "<OpenCode organization id>"}',
   description: 'OpenCode / OpenCode Go 5小时、每周与月度订阅额度（复用 DSH OPENCODE_API_KEY）',
   descriptionEn: 'OpenCode Go 5h, weekly, and monthly subscription meters (reuses DSH OPENCODE_API_KEY)',
   setupHintZh: '在 DSH「设置 → 模型」添加 opencode / opencode-go（OPENCODE_API_KEY）即可自动识别。',
@@ -2833,4 +2838,5 @@ export const EXTRA_BUILTIN_ADAPTERS = [
   ohMyPiAdapter,
   workbuddyAdapter,
   copilotAdapter,
+  newApiAdapter,
 ];

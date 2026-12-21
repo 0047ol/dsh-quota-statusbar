@@ -256,6 +256,10 @@ window.__ModuleLoader__.load({
       'prov.baseUrlLabel': '自定义端点 / Base URL（留空使用官方默认）',
       'prov.patternsLabel': '额外模型/供应商匹配正则（逗号分隔，留空使用内置规则）',
       'prov.patternsPlaceholder': '例：my-glm-proxy, custom-glm-.*',
+      'prov.extraLabel': '附加参数（JSON 对象，可选）',
+      'prov.extraPlaceholder': '例：{"userId": 12}',
+      'prov.extraKeys': '可填的键',
+      'prov.extraInvalid': '附加参数须是 JSON 对象，键在允许的名单内，值为字符串或数字',
       'prov.source': '当前数据源',
       'prov.noSource': '未检测到凭据',
       'prov.keySaved': '已安全保存',
@@ -530,6 +534,10 @@ window.__ModuleLoader__.load({
       'prov.baseUrlLabel': 'Custom endpoint / Base URL (empty = official default)',
       'prov.patternsLabel': 'Extra model/provider regex patterns (comma-separated)',
       'prov.patternsPlaceholder': 'e.g. my-glm-proxy, custom-glm-.*',
+      'prov.extraLabel': 'Extra parameters (JSON object, optional)',
+      'prov.extraPlaceholder': 'e.g. {"userId": 12}',
+      'prov.extraKeys': 'Allowed keys',
+      'prov.extraInvalid': 'Extra parameters must be a JSON object with allowed keys and string or number values',
       'prov.source': 'Detected source',
       'prov.noSource': 'No credentials found',
       'prov.keySaved': 'Saved securely',
@@ -1222,6 +1230,8 @@ window.__ModuleLoader__.load({
           defaultModel: null,
           adapters: [],
           adaptersLoaded: false,
+          // Keys an adapter's `extra` settings accept; the host sends the list with the settings.
+          extraKeys: [],
           dropinDir: '',
           dropinErrors: [],
           dshProviders: [],
@@ -1295,6 +1305,7 @@ window.__ModuleLoader__.load({
             settingsLoaded: true,
             settings: mergeClientSettings(res.settings),
             defaultModel: res.defaultModel || prev.defaultModel,
+            extraKeys: Array.isArray(res.extraKeys) && res.extraKeys.length ? res.extraKeys : prev.extraKeys,
           }));
         } catch {}
       }
@@ -4355,6 +4366,10 @@ window.__ModuleLoader__.load({
       const [keyDrafts, setKeyDrafts] = React.useState({});
       const [urlDrafts, setUrlDrafts] = React.useState({});
       const [patternDrafts, setPatternDrafts] = React.useState({});
+      const [extraDrafts, setExtraDrafts] = React.useState({});
+      const [extraErrors, setExtraErrors] = React.useState({});
+      // Keys an adapter's `extra` settings accept; the host sends the list with the settings.
+      const extraKeys = Array.isArray(state.extraKeys) ? state.extraKeys : [];
       const [testResults, setTestResults] = React.useState({});
       const [testingId, setTestingId] = React.useState('');
 
@@ -4446,14 +4461,39 @@ window.__ModuleLoader__.load({
         }
       };
 
+      // An adapter's `extra` settings, typed as one JSON object such as {"userId": 12}. The host
+      // keeps only the keys it allows, so the list it sent with the settings is checked here first.
+      const parseExtra = (adapter) => {
+        const raw = (extraDrafts[adapter.id] ?? (adapter.override?.extra ? JSON.stringify(adapter.override.extra) : '')).trim();
+        if (!raw) return { extra: {} };
+        const invalid = () => ({ error: `${t('prov.extraInvalid')}（${t('prov.extraKeys')}：${extraKeys.join(', ')}）` });
+        try {
+          const parsed = JSON.parse(raw);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return invalid();
+          const entries = Object.entries(parsed);
+          const usable = entries.every(([k, v]) => extraKeys.includes(k) && (typeof v === 'string' || typeof v === 'number') && String(v).trim());
+          if (!usable) return invalid();
+          return { extra: Object.fromEntries(entries.map(([k, v]) => [k, String(v).trim()])) };
+        } catch {
+          return invalid();
+        }
+      };
+
       const saveProviderOverride = async (adapter) => {
         const nextOverrides = { ...(settings.providerOverrides || {}) };
         const baseUrl = (urlDrafts[adapter.id] ?? adapter.override?.baseUrl ?? '').trim();
         const rawPatterns = (patternDrafts[adapter.id] ?? (adapter.override?.modelPatterns || []).join(', ')).trim();
         const modelPatterns = rawPatterns ? rawPatterns.split(',').map((s) => s.trim()).filter(Boolean) : [];
+        const parsedExtra = parseExtra(adapter);
+        if (parsedExtra.error) {
+          setExtraErrors((prev) => ({ ...prev, [adapter.id]: parsedExtra.error }));
+          return;
+        }
+        setExtraErrors((prev) => ({ ...prev, [adapter.id]: '' }));
         const entry = { ...(nextOverrides[adapter.id] || {}) };
         if (baseUrl) entry.baseUrl = baseUrl; else delete entry.baseUrl;
         if (modelPatterns.length) entry.modelPatterns = modelPatterns; else delete entry.modelPatterns;
+        if (Object.keys(parsedExtra.extra).length > 0) entry.extra = parsedExtra.extra; else delete entry.extra;
         if (Object.keys(entry).length > 0) nextOverrides[adapter.id] = entry;
         else delete nextOverrides[adapter.id];
         await savePatch({ providerOverrides: nextOverrides });
@@ -5150,6 +5190,24 @@ window.__ModuleLoader__.load({
                                     placeholder: t('prov.patternsPlaceholder'),
                                     onChange: (e) => setPatternDrafts((p) => ({ ...p, [a.id]: e.currentTarget.value })),
                                   }),
+                                ),
+                                h('div', { className: 'dqs-field' },
+                                  h('label', { className: 'dqs-field-label' }, t('prov.extraLabel')),
+                                  h('input', {
+                                    type: 'text',
+                                    className: 'dqs-input',
+                                    value: extraDrafts[a.id] ?? (a.override?.extra ? JSON.stringify(a.override.extra) : ''),
+                                    placeholder: a.extraHint || t('prov.extraPlaceholder'),
+                                    onChange: (e) => {
+                                      const value = e.currentTarget.value;
+                                      setExtraDrafts((p) => ({ ...p, [a.id]: value }));
+                                      if (extraErrors[a.id]) setExtraErrors((p) => ({ ...p, [a.id]: '' }));
+                                    },
+                                  }),
+                                  h('div', {
+                                    className: 'dqs-hint',
+                                    style: extraErrors[a.id] ? { color: 'var(--dsw-alias-state-error-primary)' } : undefined,
+                                  }, extraErrors[a.id] || `${t('prov.extraKeys')}：${extraKeys.join(', ')}`),
                                 ),
                                 h('div', { className: 'dqs-drawer-actions' },
                                   h('button', {

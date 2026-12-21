@@ -102,7 +102,8 @@ const VALID_CUSTOM_KINDS = new Set(['plan', 'balance']);
 const VALID_CUSTOM_PROTOCOLS = new Set(['auto', 'newapi', 'sub2api', 'cpa', 'json']);
 const VALID_METHODS = new Set(['GET', 'POST']);
 const VALID_AUTO_SCOPES = new Set(['fiveHour', 'weekly', 'both']);
-const ALLOWED_EXTRA_KEYS = new Set(['accountId', 'projectId', 'teamId', 'orgId']);
+/** Keys an adapter's `extra` settings may carry (sent to the UI so it validates the same list). */
+export const ALLOWED_EXTRA_KEYS = new Set(['accountId', 'projectId', 'teamId', 'orgId', 'userId']);
 const FORBIDDEN_AUTH_HEADERS = new Set(['host', 'cookie', 'content-length', 'transfer-encoding', 'connection', 'origin', 'referer']);
 const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
