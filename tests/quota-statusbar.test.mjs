@@ -356,6 +356,40 @@ test('SessionAnalyticsService decodes multi-frame zstd logs and computes speed c
   }
 });
 
+test('Custom analytics dates include both local days and exclude adjacent midnights', async () => {
+  const start = new Date(2024, 1, 29).getTime();
+  const next = new Date(2024, 2, 1).getTime();
+  const end = new Date(2024, 2, 2).getTime();
+  const events = [start - 1, start, next - 1, next, end - 1, end].flatMap((time, i) => [
+    { type: 'model/selection', time, data: { model: i % 2 ? 'A' : 'B' } },
+    { type: 'assistant/message', time, data: { turn: i + 1, usage: { outputTokens: 2 ** i } } },
+    { type: 'tool/result', time, data: { name: 'read' } },
+  ]);
+  const session = parseSessionEventsText([events.map((e) => JSON.stringify(e)).join('\n')], { sessionId: 'example' });
+  const svc = new SessionAnalyticsService({ now: () => end });
+  svc.ensureScanned = async () => {};
+  svc._allSessions = () => [session];
+  const query = (range, options) => svc.getAnalytics({ range, month: '2024-02', ...options });
+  const first = await query('dates:2024-02-29:2024-02-29');
+  const second = await query('dates:2024-03-01:2024-03-01');
+  const range = 'dates:2024-02-29:2024-03-01';
+  const both = await query(range);
+  assert.equal(both.appliedDates, range);
+  assert.equal(first.summary.totalTokens, 6);
+  assert.equal(second.summary.totalTokens, 24);
+  for (const key of ['totalTokens', 'requests', 'toolCalls']) {
+    assert.equal(both.summary[key], first.summary[key] + second.summary[key]);
+  }
+  assert.equal(both.summary.toolCalls, 4);
+  assert.deepEqual(both.dailySeries.map((d) => d.totalTokens), [6, 24]);
+  assert.deepEqual(both.calendarDays.map((d) => d.day), ['2024-02-29']);
+  assert.equal((await query(range, { models: ['A'] })).summary.totalTokens, 10);
+  assert.equal((await query(range, { scope: 'session', sessionId: 'other' })).summary.requests, 0);
+  for (const invalid of ['dates:2024-02-30:2024-03-01', 'dates:2024-03-01:2024-02-29', 'dates:2024-02-29:']) {
+    await assert.rejects(query(invalid), /Invalid date range/);
+  }
+});
+
 test('DeepSeek dual-credential routing works cleanly for both-configured, account-only, and apikey-only', async () => {
   const dir = await makeTempDir('dqs-deepseek-');
   try {
