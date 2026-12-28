@@ -3964,7 +3964,7 @@ window.__ModuleLoader__.load({
     /* =========================================================================
      * 5b. Per-Turn Answer Footer Rate & Cost Line (conversation.chat.turnTail)
      * ======================================================================= */
-    function TurnRateFooter({ store, turn: location, sessionId, useChat = noopHook, useProjection = noopHook, useSessions = noopHook, t: tProp }) {
+    function TurnRateFooter({ store, turn: location, sessionId, useChat = noopHook, useProjection = noopHook, useSessions = noopHook, t: tProp, compact = false }) {
       // DSH passes a TurnLocation; both the summary and settled nodes use its numeric turn.
       const turn = typeof location === 'object' ? location?.turn : location;
       const state = React.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
@@ -4043,6 +4043,14 @@ window.__ModuleLoader__.load({
         : (dockSummary?.session?.avgTps ?? null);
       const cumTokens = turnTotalTokens || 0;
 
+      const metrics = { turn, modelName, avgTps, ttftMs, outTok, decodeMs, segments,
+        peakTps, sessAvgTps, cumTokens, estCost, endTs, zhFlag };
+      const footer = legacyTurnRate(metrics);
+      return compact ? compactTurnRate({ ...metrics, sessionId, footer, hostTurn }) : footer;
+    }
+
+    function legacyTurnRate({ turn, modelName, avgTps, ttftMs, outTok, decodeMs, segments,
+      peakTps, sessAvgTps, cumTokens, estCost, endTs, zhFlag }) {
       const parts = [];
       if (modelName || avgTps != null) {
         parts.push(
@@ -4078,6 +4086,102 @@ window.__ModuleLoader__.load({
         h('span', { className: `dqs-turn-bolt dqs-tier-${tierForTps(avgTps)}` }, '⚡'),
         h('span', null, parts.join(' · ')),
       );
+    }
+
+    function compactTurnRate({ turn, sessionId, footer, modelName, avgTps, ttftMs, outTok, decodeMs,
+      segments, peakTps, sessAvgTps, cumTokens, estCost, hostTurn, zhFlag }) {
+      const cost = Number.isFinite(estCost) && estCost > 0
+        ? `${zhFlag ? '预估' : 'Est.'} ${estCost < 0.01 ? '<¥0.01' : `¥${estCost.toFixed(2)}`}` : '';
+      const speed = value => Number.isFinite(value) ? `${formatTps(value)} tok/s` : '';
+      const rows = [
+        [zhFlag ? '模型' : 'Model', modelName],
+        [zhFlag ? '本轮均速' : 'Turn speed', speed(avgTps)],
+        [zhFlag ? '首字延迟' : 'TTFT', ttftMs != null && formatDuration(ttftMs)],
+        [zhFlag ? '输出' : 'Output', outTok > 0 && `${formatCount(outTok)} tok`],
+        [zhFlag ? '生成耗时' : 'Generation time', decodeMs > 0 && formatDuration(decodeMs)],
+        [zhFlag ? '生成段数' : 'Segments', segments],
+        [zhFlag ? '峰值速度' : 'Peak speed', speed(peakTps)],
+        [zhFlag ? '会话均速' : 'Session speed', speed(sessAvgTps)],
+        [zhFlag ? '总计' : 'Total', cumTokens > 0 && `${formatTokens(cumTokens, zhFlag)} tok`],
+      ];
+      if (cost && typeof hostTurn.isFallbackPrice === 'boolean') {
+        rows.push([zhFlag ? '计价依据' : 'Pricing', hostTurn.isFallbackPrice
+          ? (zhFlag ? '通用参考价' : 'Fallback rates') : (zhFlag ? '模型参考价' : 'Model rates')]);
+      }
+      return h(CompactTurnRate, { key: `${sessionId}:${turn}`, turn, footer, rows, cost, speed: speed(avgTps), zhFlag });
+    }
+
+    // Only the tail knows the turn; the action slot receives a message ID. Pair
+    // our own elements within one tail, never move or modify native controls.
+    function TurnRateSeat() {
+      return h('span', { className: 'dqs-turn-seat' });
+    }
+
+    function CompactTurnRate({ turn, footer, rows, cost, speed, zhFlag }) {
+      const marker = React.useRef(null);
+      const [seat, setSeat] = React.useState(null);
+      React.useLayoutEffect(() => {
+        const tail = marker.current?.closest('[data-turn-tail]');
+        if (!tail || !ReactDOM.createPortal) return;
+        const sync = () => {
+          const target = tail.querySelector('.dqs-turn-seat');
+          setSeat(target?.closest('[data-turn-tail]') === tail ? target : null);
+        };
+        sync();
+        if (typeof MutationObserver === 'undefined') return;
+        const observer = new MutationObserver(sync);
+        observer.observe(tail, { childList: true, subtree: true });
+        return () => observer.disconnect();
+      }, []);
+      return h(React.Fragment, null, h('span', { hidden: true, ref: marker }),
+        seat ? ReactDOM.createPortal(h(TurnRateButton, { turn, rows, cost, speed, zhFlag }), seat) : footer);
+    }
+
+    function TurnRateButton({ turn, rows, cost, speed, zhFlag }) {
+      const anchor = React.useRef(null);
+      const panel = React.useRef(null);
+      const timer = React.useRef(null);
+      const [mode, setMode] = React.useState('');
+      const clear = () => clearTimeout(timer.current);
+      const close = () => { clear(); setMode(''); };
+      const leave = () => { clear(); timer.current = setTimeout(() => setMode(m => m === 'pinned' ? m : ''), 160); };
+      React.useEffect(() => clear, []);
+      React.useEffect(() => {
+        if (!mode) return;
+        const doc = anchor.current.ownerDocument;
+        const outside = e => { if (!anchor.current?.contains(e.target) && !panel.current?.contains(e.target)) close(); };
+        const escape = e => { if (e.key === 'Escape') close(); };
+        doc.addEventListener('pointerdown', outside, true);
+        doc.addEventListener('keydown', escape, true);
+        return () => {
+          doc.removeEventListener('pointerdown', outside, true);
+          doc.removeEventListener('keydown', escape, true);
+        };
+      }, [mode]);
+      const label = zhFlag ? '本轮性能' : 'Turn performance';
+      const summary = cost || speed || label;
+      const pos = useFloatingPosition(mode ? anchor.current : null, panel, 288, [summary, rows.length]);
+      return h(React.Fragment, null,
+        h('button', {
+          type: 'button', className: 'dqs-turn-chip', ref: anchor, 'data-dsh-turn-rate': String(turn),
+          'aria-expanded': !!mode, 'aria-haspopup': 'dialog', 'data-action-ongoing': mode ? '' : undefined,
+          onPointerEnter: e => {
+            if (e.pointerType === 'touch') return;
+            clear(); timer.current = setTimeout(() => setMode(m => m || 'hover'), 220);
+          },
+          onPointerLeave: leave, onBlur: close,
+          onFocus: e => { if (e.currentTarget.matches(':focus-visible')) { clear(); setMode('focus'); } },
+          onClick: e => { e.stopPropagation(); clear(); setMode(m => m === 'pinned' ? '' : 'pinned'); },
+        }, summary),
+        mode && ReactDOM.createPortal(h('div', {
+          className: 'dqs-popover dqs-turn-details', ref: panel, role: 'dialog', 'aria-label': label,
+          style: pos || { visibility: 'hidden', width: 288 },
+          onPointerEnter: clear, onPointerLeave: leave, onMouseDown: e => e.preventDefault(),
+        }, h('strong', null, cost || label),
+        ...rows.filter(([, value]) => value).map(([key, value]) =>
+          h('div', { key }, h('span', null, key), h('span', null, value))),
+        cost && h('small', null, zhFlag ? '仅供参考，非实际扣费' : 'Estimate only, not a charge')),
+        anchor.current.ownerDocument.body));
     }
 
     /* =========================================================================
@@ -5844,6 +5948,12 @@ window.__ModuleLoader__.load({
   font-variant-numeric:tabular-nums;outline:none;
 }
 .dqs-popover{padding:14px 16px 12px}
+.dqs-turn-seat:empty{display:none}
+.dqs-turn-chip{background:transparent;border:0;color:inherit;cursor:pointer;font:inherit;font-size:12px;white-space:nowrap;padding:3px 5px;border-radius:6px}
+.dqs-turn-chip:hover,.dqs-turn-chip[aria-expanded=true]{background:var(--dsw-alias-bg-layer-2)}
+.dqs-turn-details>div{display:flex;justify-content:space-between;gap:12px;margin:5px 0}
+.dqs-turn-details>div>span:last-child{text-align:right;overflow-wrap:anywhere}
+.dqs-turn-details small{color:var(--dsw-alias-label-secondary)}
 .dqs-analytics-pop{padding:14px 16px 14px}
 .dqs-pop-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
 .dqs-pop-title-wrap{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
@@ -6394,8 +6504,11 @@ window.__ModuleLoader__.load({
           id: 'quota-turn-rate',
           order: 10,
           locale: LOCALE_NS,
-          inject: () => ({ store }),
+          inject: () => ({ store, compact: true }),
         }, TurnRateFooter));
+        ctx.slots.inject('conversation.chat.assistant-actions', () => ctx.slots.register({
+          name: 'conversation.chat.assistant-actions', id: 'quota-turn-rate-seat', order: 30,
+        }, TurnRateSeat));
 
         // 4. Shadow DSH native activity/usage (priority 0) and optionally co-installed
         //    dsh-statusbar-config stats (priority -1) independently with priority -10.
