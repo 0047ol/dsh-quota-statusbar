@@ -295,6 +295,73 @@ test('Hover refresh enforces 60s throttle while manual refresh bypasses cache im
   }
 });
 
+// Exercise the browser factory without adding React or a DOM to the host test suite.
+async function loadMenuField(React, document, Menu) {
+  const source = await fs.readFile(new URL('../client.js', import.meta.url), 'utf8');
+  const vm = await import('node:vm');
+  let factory;
+  const window = { __ModuleLoader__: { load: entry => { factory = entry.factory; } } };
+  vm.runInNewContext(source.replace('function QuotaPopover(',
+    'return { MenuField, shouldDismissPanel, isPanelTarget }; function QuotaPopover('), { window, document });
+  return factory(name => {
+    if (name === 'react') return React;
+    if (name === 'react-dom') return {};
+    if (name === '@deepseek-ai/dsh-client-ui-primitives' && Menu) return { Menu };
+    throw new Error(`Unavailable: ${name}`);
+  });
+}
+
+test('menu fields use native selects when the client has no primitives', async () => {
+  assert.equal((await loadMenuField({}, {})).MenuField, 'select');
+});
+
+test('menu fields handle keyboard, hover lock, controlled values and portal dismissal', async () => {
+  let expanded = false, cleanup, list;
+  const React = {
+    createElement: (type, props, children) => ({ type, props: { ...props, children } }),
+    Children: { toArray: children => children.flat() }, isValidElement: child => !!child?.props,
+    useRef: current => ({ current }), useCallback: fn => fn,
+    useState: () => [expanded, next => { expanded = next; }],
+    useEffect: effect => { cleanup?.(); cleanup = effect(); },
+  };
+  const Menu = () => {};
+  const document = { querySelector: selector => selector === list };
+  const { MenuField, shouldDismissPanel, isPanelTarget } = await loadMenuField(React, document, Menu);
+  const locks = [], changes = [];
+  const option = (value, disabled) => React.createElement('option', { value, disabled }, `Label ${value}`);
+  const render = disabled => MenuField({
+    value: '', disabled, children: [option(''), [option(60), option(90, true)]], 'aria-label': 'Interval',
+    onFocus: () => locks.push(true), onBlur: () => locks.push(false),
+    onChange: e => changes.push([e.target.value, e.currentTarget.value]),
+  });
+  const initial = render();
+  assert.equal(initial.type, Menu);
+  assert.equal(initial.props.anchor.props['aria-label'], 'Interval');
+  initial.props.anchor.props.onKeyDown({ key: 'ArrowDown', preventDefault() {} });
+  const menu = render().props;
+  assert.equal(menu.open && menu.portal, true);
+  assert.equal(menu.selectedId, menu.items[0].id);
+  assert.deepEqual(locks, [true]);
+  list = `.${menu.listClassName}`;
+  assert.equal(isPanelTarget({ closest: document.querySelector }), true);
+  assert.equal(isPanelTarget({}, null, { contains: () => false }), false);
+  assert.equal(shouldDismissPanel({ key: 'Escape' }), false);
+  menu.onClose();
+  list = null;
+  assert.equal(render().props.open, false);
+  assert.deepEqual(locks, [true, false]);
+  assert.equal(shouldDismissPanel({ key: 'Escape', defaultPrevented: true }), false);
+  assert.equal(shouldDismissPanel({ key: 'Escape' }), true);
+  initial.props.anchor.props.onClick({ stopPropagation() {} });
+  assert.equal(render().props.open, true);
+  for (const item of menu.items) menu.onSelect(item.id);
+  assert.equal(render().props.open, false);
+  const busy = render(true).props;
+  assert.equal(busy.anchor.props.disabled, true);
+  busy.onSelect(menu.items[1].id);
+  assert.deepEqual(changes, [['60', '60']]);
+});
+
 test('SessionAnalyticsService decodes multi-frame zstd logs and computes speed calendar, tokens, and tools', async () => {
   const dir = await makeTempDir('dqs-analytics-');
   const sessDir = path.join(dir, '--proj--', 'session-test-1');

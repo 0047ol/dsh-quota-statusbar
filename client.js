@@ -889,6 +889,63 @@ window.__ModuleLoader__.load({
       return `${Math.floor(whole / 3600)}h${Math.floor((whole % 3600) / 60)}m`;
     }
 
+    let FieldMenu;
+    try { FieldMenu = require('@deepseek-ai/dsh-client-ui-primitives').Menu; } catch { /* older clients */ }
+    const MenuField = FieldMenu ? MenuFieldButton : 'select';
+    const FIELD_LIST = '.dqs-field-list';
+
+    // Portal events reach document outside the panel. Let Menu handle the first Escape.
+    function shouldDismissPanel(event) {
+      return event.key === 'Escape' && !event.defaultPrevented && !document.querySelector(FIELD_LIST);
+    }
+
+    function isPanelTarget(target, anchor, panel) {
+      return !!(target?.closest?.(FIELD_LIST) || anchor?.contains(target) || panel?.contains(target));
+    }
+
+    function MenuFieldButton({ children, value, disabled, onChange, onFocus, onBlur, onMouseDown, className = '', ...attrs }) {
+      const anchorRef = React.useRef(null);
+      const [expanded, setExpanded] = React.useState(false);
+      const close = React.useCallback(() => setExpanded(false), []);
+      const items = React.Children.toArray(children).filter(React.isValidElement).map(({ props }, index) => ({
+        id: `field-${index}`, label: props.children, value: String(props.value ?? props.children), disabled: !!props.disabled,
+      }));
+      const selected = items.find(item => item.value === String(value)) ?? items[0];
+      const inactive = disabled || !items.length;
+      const open = expanded && !inactive;
+      // Hold the hover popover while focus moves from the button into the portal.
+      React.useEffect(() => {
+        if (inactive) close();
+        if (!open) return;
+        onFocus?.();
+        return () => onBlur?.();
+      }, [open, inactive, close]);
+
+      const anchor = h('button', {
+        ...attrs, ref: anchorRef, type: 'button', disabled: inactive,
+        className: `${className} dqs-field-button`, 'aria-haspopup': 'menu', 'aria-expanded': open,
+        onClick: e => { e.stopPropagation(); setExpanded(!open); },
+        onKeyDown: e => {
+          if (!open && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+            e.preventDefault();
+            setExpanded(true);
+          }
+        },
+      }, h('span', null, selected?.label));
+      return h(FieldMenu, {
+        open, anchor, anchorRef, items, selectedId: selected?.id, onClose: close,
+        compact: true, portal: true, minWidthFromAnchor: true, maxVisibleRows: 8,
+        className: 'dqs-field-wrap', listClassName: FIELD_LIST.slice(1),
+        onSelect: id => {
+          const item = items.find(entry => entry.id === id);
+          close();
+          if (inactive || !item || item.disabled || item.value === String(value)) return;
+          const field = { value: item.value };
+          onChange?.({ target: field, currentTarget: field });
+        },
+      });
+    }
+
     function formatDuration(ms) {
       const v = Number(ms) || 0;
       if (v <= 0) return '0s';
@@ -1943,15 +2000,14 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => {
         const onKey = (e) => {
-          if (e.key === 'Escape') {
+          if (shouldDismissPanel(e)) {
             onClose();
             if (anchorEl && typeof anchorEl.focus === 'function') anchorEl.focus();
           }
         };
         const onPointerDown = (e) => {
           const target = e.target;
-          if (anchorEl && anchorEl.contains(target)) return;
-          if (panelRef.current && panelRef.current.contains(target)) return;
+          if (isPanelTarget(target, anchorEl, panelRef.current)) return;
           onClose();
         };
         document.addEventListener('keydown', onKey);
@@ -2385,7 +2441,7 @@ window.__ModuleLoader__.load({
                 }, label),
               ),
             ),
-            h('select', {
+            h(MenuField, {
               className: 'dqs-pop-select',
               value: state.manualPeekAdapterId,
               'aria-label': t('sec.routingMode'),
@@ -2841,15 +2897,14 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => {
         const onKey = (e) => {
-          if (e.key === 'Escape') {
+          if (shouldDismissPanel(e)) {
             onClose();
             if (anchorEl && typeof anchorEl.focus === 'function') anchorEl.focus();
           }
         };
         const onPointerDown = (e) => {
           const target = e.target;
-          if (anchorEl && anchorEl.contains(target)) return;
-          if (panelRef.current && panelRef.current.contains(target)) return;
+          if (isPanelTarget(target, anchorEl, panelRef.current)) return;
           onClose();
         };
         document.addEventListener('keydown', onKey);
@@ -3487,15 +3542,14 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => {
         const onKey = (e) => {
-          if (e.key === 'Escape') {
+          if (shouldDismissPanel(e)) {
             onClose();
             if (anchorEl && typeof anchorEl.focus === 'function') anchorEl.focus();
           }
         };
         const onPointerDown = (e) => {
           const target = e.target;
-          if (anchorEl && anchorEl.contains(target)) return;
-          if (panelRef.current && panelRef.current.contains(target)) return;
+          if (isPanelTarget(target, anchorEl, panelRef.current)) return;
           onClose();
         };
         document.addEventListener('keydown', onKey);
@@ -4253,7 +4307,7 @@ window.__ModuleLoader__.load({
           ),
           h('div', { className: 'dqs-field' },
             h('label', { className: 'dqs-field-label' }, zhFlag ? '适用额度窗口' : 'Eligible window'),
-            h('select', {
+            h(MenuField, {
               className: 'dqs-select',
               disabled: busy,
               value: scopeDraft,
@@ -4707,7 +4761,7 @@ window.__ModuleLoader__.load({
                         h('span', { className: 'dqs-label' }, t('sec.chipPlacement')),
                         h('span', { className: 'dqs-hint' }, t('sec.chipPlacementHint')),
                       ),
-                      h('select', {
+                      h(MenuField, {
                         className: 'dqs-select',
                         'aria-label': t('sec.chipPlacement'),
                         value: settings.chipPlacement,
@@ -4915,7 +4969,7 @@ window.__ModuleLoader__.load({
                       h('div', { className: 'dqs-copy' },
                         h('span', { className: 'dqs-label' }, t('sec.refreshInterval')),
                       ),
-                      h('select', {
+                      h(MenuField, {
                         className: 'dqs-select',
                         'aria-label': t('sec.refreshInterval'),
                         value: String(settings.refreshIntervalSec),
@@ -5078,7 +5132,7 @@ window.__ModuleLoader__.load({
                           h('div', { className: 'dqs-copy' },
                             h('span', { className: 'dqs-label' }, t('sec.pinnedAdapter')),
                           ),
-                          h('select', {
+                          h(MenuField, {
                             className: 'dqs-select',
                             'aria-label': t('sec.pinnedAdapter'),
                             value: settings.pinnedAdapterId || '',
@@ -5405,7 +5459,7 @@ window.__ModuleLoader__.load({
                       h('div', { className: 'dqs-form-grid' },
                         h('div', { className: 'dqs-field' },
                           h('label', { className: 'dqs-field-label' }, zhFlag ? '网关协议类型' : 'Gateway protocol'),
-                          h('select', {
+                          h(MenuField, {
                             className: 'dqs-select',
                             'aria-label': zhFlag ? '网关协议类型' : 'Gateway protocol',
                             value: customForm.protocol,
@@ -5481,7 +5535,7 @@ window.__ModuleLoader__.load({
                               h('div', { className: 'dqs-field' },
                                 h('label', { className: 'dqs-field-label' }, zhFlag ? '数据类型 / 方法' : 'Kind / Method'),
                                 h('div', { className: 'dqs-inline' },
-                                  h('select', {
+                                  h(MenuField, {
                                     className: 'dqs-select',
                                     'aria-label': zhFlag ? '数据类型' : 'Kind',
                                     value: customForm.kind,
@@ -5490,7 +5544,7 @@ window.__ModuleLoader__.load({
                                     h('option', { value: 'plan' }, zhFlag ? '套餐窗口' : 'Plan'),
                                     h('option', { value: 'balance' }, zhFlag ? '余额型' : 'Balance'),
                                   ),
-                                  h('select', {
+                                  h(MenuField, {
                                     className: 'dqs-select dqs-select-sm',
                                     'aria-label': 'HTTP method',
                                     value: customForm.method,
@@ -6178,6 +6232,13 @@ window.__ModuleLoader__.load({
 .dqs-input{width:100%}
 .dqs-select{min-width:130px;cursor:pointer}
 .dqs-select-sm{min-width:74px}
+.dqs-field-wrap{min-width:0;max-width:100%}
+.dqs-field-button{display:flex;align-items:center;justify-content:space-between;gap:6px;max-width:100%}
+.dqs-field-button.dqs-pop-select{max-width:195px}
+.dqs-field-button>span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.dqs-field-button::after{content:'';flex:none;width:5px;height:5px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:translateY(-1px) rotate(45deg)}
+.dqs-field-button:disabled{cursor:default;opacity:.55}
+.dqs-field-list{max-width:calc(100vw - 24px);z-index:1301}
 .dqs-preset-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:8px}
 .dqs-var-chips{display:flex;flex-wrap:wrap;gap:5px;margin-top:8px}
 .dqs-var-chip{
