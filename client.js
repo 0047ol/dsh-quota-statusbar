@@ -9,7 +9,7 @@
  *    Token Breakdown, and Tool Latency Ranking) + clean shadowing of duplicate native pills
  *  - `plugins.bundle.config`: 3-tab settings card (Display & Template, Providers, Extensions)
  *
- * Uses only browser-bundled `react` and `react-dom` plus DSH `--dsw-*` theme tokens.
+ * Uses browser-bundled React, ReactDOM, UI primitives and DSH `--dsw-*` theme tokens.
  */
 window.__ModuleLoader__.load({
   id: 'dsh-quota-statusbar',
@@ -18,6 +18,35 @@ window.__ModuleLoader__.load({
     const ReactDOM = require('react-dom');
     const h = React.createElement;
     const Fragment = React.Fragment;
+
+    // DSH theme sprite first. Older clients and missing glyphs use the same 16px stroke grid.
+    let quotaPrimitives;
+    try { quotaPrimitives = require('@deepseek-ai/dsh-client-ui-primitives'); } catch { /* older DSH */ }
+    const quotaPaths = {
+      Settings: 'M6 2l.5-1h3l.5 1 1 1 2-.2 1.5 2.6-1.2 1.5v2.2l1.2 1.5-1.5 2.6-2-.2-1 1-.5 1h-3L6 14l-1-1-2 .2-1.5-2.6 1.2-1.5V6.9L1.5 5.4 3 2.8l2 .2z M10.5 8a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0',
+      Check: 'M2.5 8l3.5 3.5L13.5 4', Close: 'M3.5 3.5l9 9m0-9-9 9',
+      ChevronLeft: 'M10 3L5 8l5 5', ChevronRight: 'M6 3l5 5-5 5', ChevronDown: 'M3 6l5 5 5-5',
+      WarningTriangle: 'M8 1.5L15 14H1z M8 6v3m0 2.2v.1',
+      Refresh: 'M14 6a6 6 0 1 0 0 4 M14 2v4h-4', Plus: 'M8 2v12M2 8h12',
+      Gauge: 'M2 12a6.5 6.5 0 1 1 12 0H2z M8 10l3-4',
+      Data: 'M2 14h12M3 11V7m5 4V2m5 9V5',
+      Clock: 'M14.5 8a6.5 6.5 0 1 1-13 0 6.5 6.5 0 1 1 13 0 M8 4v4l3 2',
+      FolderOpen: 'M1.5 12V3h5l2 2h5v2M1.5 13l2-6H15l-2 6z',
+      Chat: 'M4 2h8q2 0 2 2v6q0 2-2 2H7l-4 2v-2q-1 0-1-2V4q0-2 2-2z M5 6h6M5 9h4',
+      Calendar: 'M2 3.5h12V14H2z M5 1.5v4m6-4v4M2 7h12M5 10h2',
+      Wrench: 'M14 4.5a4 4 0 0 1-5 5L4.5 14A1.8 1.8 0 0 1 2 11.5L6.5 7a4 4 0 0 1 5-5L9 4.5 11.5 7z',
+    };
+    function quotaIcon(name, size = 13) {
+      const Component = quotaPrimitives?.[`Icon${name}OutlineRegular`] ?? quotaPrimitives?.[`Icon${name}OutlineMedium`];
+      const className = 'dqs-icon';
+      return Component ? h(Component, { size, className }) : h('svg', {
+        className, width: size, height: size, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor',
+        strokeWidth: 1.3, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true', focusable: 'false',
+      }, h('path', { d: quotaPaths[name] }));
+    }
+    function quotaCaption(name, label) {
+      return h(Fragment, null, quotaIcon(name), ' ', label);
+    }
 
     const PLUGIN_ID = 'dsh-quota-statusbar';
     const LOCALE_NS = 'dsh-quota-statusbar';
@@ -217,7 +246,7 @@ window.__ModuleLoader__.load({
       'sec.replaceNative': '替代 DSH 默认统计栏',
       'sec.replaceNativeHint': '开启后自动隐藏 DSH 默认统计胶囊与旧统计行，彻底消除底部拥挤。',
       'sec.dockItems': '底部默认显示项（模板留空时生效）',
-      'sec.dockItemsHint': '建议保持 3–4 项最清爽，其余项可随时在底部 ⚙ 快捷面板切换。',
+      'sec.dockItemsHint': '建议保持 3–4 项最清爽，其余项可随时在底部快捷设置面板切换。',
       'sec.template': '自定义文本模板（${变量} 语法，留空使用交互胶囊栏）',
       'sec.templateHint': '填写后以单行模板展示；点击下方变量芯片插入到光标处，回车或失焦即保存。',
       'sec.templatePlaceholder': '留空=ZCode 风格可点击交互状态栏；或输入如 ${tps} tok/s | 缓存 ${cache}% | ${quota}',
@@ -500,7 +529,7 @@ window.__ModuleLoader__.load({
       'sec.replaceNative': 'Replace default DSH stats bar',
       'sec.replaceNativeHint': 'Shadow DSH default stats pills so the dock shows one clean, uncluttered bar.',
       'sec.dockItems': 'Default dock items (when template is empty)',
-      'sec.dockItemsHint': 'Keep 3–4 items enabled for an airy dock; toggle anytime from the ⚙ button.',
+      'sec.dockItemsHint': 'Keep 3–4 items enabled for an airy dock; toggle anytime from the quick settings button.',
       'sec.template': 'Custom text template (${variable} syntax, empty = interactive dock)',
       'sec.templateHint': 'Click a variable chip to insert at cursor; press Enter or blur to save.',
       'sec.templatePlaceholder': 'Empty = interactive ZCode-style pills; or e.g. ${tps} tok/s | Cache ${cache}% | ${quota}',
@@ -2045,7 +2074,7 @@ window.__ModuleLoader__.load({
                       onClose();
                       if (anchorEl && typeof anchorEl.focus === 'function') anchorEl.focus();
                     },
-                  }, '×')
+                  }, quotaIcon('Close', 14))
                 : null,
             ),
           ),
@@ -2078,9 +2107,7 @@ window.__ModuleLoader__.load({
             ? h('div', {
                 className: `dqs-auto-event ${snapshot.autoRedeemEvent.ok ? 'dqs-tier-low' : 'dqs-tier-high'}`,
               },
-                snapshot.autoRedeemEvent.ok
-                  ? `✓ ${snapshot.autoRedeemEvent.message}`
-                  : `⚠ ${snapshot.autoRedeemEvent.message}`,
+                quotaCaption(snapshot.autoRedeemEvent.ok ? 'Check' : 'WarningTriangle', snapshot.autoRedeemEvent.message),
               )
             : null,
 
@@ -2402,7 +2429,7 @@ window.__ModuleLoader__.load({
             },
               h('option', { value: '' }, defaultSelectLabel),
               state.adapters.map((a) =>
-                h('option', { key: a.id, value: a.id }, `${adapterLabel(a)}${a.hasCredential ? ' ●' : ''}`),
+                h('option', { key: a.id, value: a.id }, `${adapterLabel(a)}${a.hasCredential ? (zhFlag ? '（已配置凭据）' : ' (credentials set)') : ''}`),
               ),
             ),
             h('button', {
@@ -2410,7 +2437,7 @@ window.__ModuleLoader__.load({
               className: 'dqs-pop-refresh',
               disabled: loading,
               onClick: onRefresh,
-            }, loading ? t('pop.refreshing') : `↻ ${t('pop.refresh')}`),
+            }, loading ? t('pop.refreshing') : quotaCaption('Refresh', t('pop.refresh'))),
           ),
 
           h('div', { className: 'dqs-pop-footer' },
@@ -3072,9 +3099,9 @@ window.__ModuleLoader__.load({
           h('div', { className: 'dqs-an-header' },
             h('div', { className: 'dqs-an-views', role: 'tablist' },
               [
-                ['speed', '⚡', t('an.tabSpeed')],
-                ['tokens', '📊', t('an.tabTokens')],
-                ['tools', '🔧', t('an.tabTools')],
+                ['speed', 'Gauge', t('an.tabSpeed')],
+                ['tokens', 'Data', t('an.tabTokens')],
+                ['tools', 'Wrench', t('an.tabTools')],
               ].map(([id, icon, lbl]) =>
                 h('button', {
                   key: id,
@@ -3084,7 +3111,7 @@ window.__ModuleLoader__.load({
                   className: 'dqs-an-view-btn',
                   'data-active': view === id ? 'true' : 'false',
                   onClick: () => setView(id),
-                }, `${icon} ${lbl}`),
+                }, quotaCaption(icon, lbl)),
               ),
             ),
             h('div', { className: 'dqs-an-filters' },
@@ -3138,7 +3165,7 @@ window.__ModuleLoader__.load({
                   onClose();
                   if (anchorEl && typeof anchorEl.focus === 'function') anchorEl.focus();
                 },
-              }, '×'),
+              }, quotaIcon('Close', 14)),
             ),
           ),
 
@@ -3311,9 +3338,9 @@ window.__ModuleLoader__.load({
                         ),
                         speedChartMode === 'calendar'
                           ? h('div', { className: 'dqs-month-nav' },
-                              h('button', { type: 'button', className: 'dqs-mini-btn', 'aria-label': zhFlag ? '上个月' : 'Previous month', onClick: () => setMonth((m) => shiftMonth(m, -1)) }, '‹'),
+                              h('button', { type: 'button', className: 'dqs-mini-btn', 'aria-label': zhFlag ? '上个月' : 'Previous month', onClick: () => setMonth((m) => shiftMonth(m, -1)) }, quotaIcon('ChevronLeft')),
                               h('span', { className: 'dqs-month-lbl' }, monthTitle),
-                              h('button', { type: 'button', className: 'dqs-mini-btn', 'aria-label': zhFlag ? '下个月' : 'Next month', onClick: () => setMonth((m) => shiftMonth(m, 1)) }, '›'),
+                              h('button', { type: 'button', className: 'dqs-mini-btn', 'aria-label': zhFlag ? '下个月' : 'Next month', onClick: () => setMonth((m) => shiftMonth(m, 1)) }, quotaIcon('ChevronRight')),
                             )
                           : (summary.spanStartTs
                               ? h('span', { className: 'dqs-muted dqs-span-lbl' }, formatTimeSpanRange(summary.spanStartTs, summary.spanEndTs))
@@ -3470,7 +3497,7 @@ window.__ModuleLoader__.load({
     }
 
     /* =========================================================================
-     * 4. Quick Settings Gear Popover (right above ⚙ on bottom dock)
+     * 4. Quick Settings Gear Popover (right above settings on bottom dock)
      * ======================================================================= */
     function QuickGearPopover({ anchorEl, store, state, t, onClose }) {
       const panelRef = React.useRef(null);
@@ -3526,13 +3553,13 @@ window.__ModuleLoader__.load({
           style,
         },
           h('div', { className: 'dqs-pop-head' },
-            h('div', { className: 'dqs-pop-title' }, `⚙ ${t('an.gearTitle')}`),
+            h('div', { className: 'dqs-pop-title' }, quotaCaption('Settings', t('an.gearTitle'))),
             h('button', {
               type: 'button',
               className: 'dqs-pop-close',
               'aria-label': t('pop.close'),
               onClick: onClose,
-            }, '×'),
+            }, quotaIcon('Close', 14)),
           ),
           h('div', { className: 'dqs-gear-list' },
             ['speed', 'ttft', 'session', 'cache', 'counts', 'durations', 'today', 'total', 'tools'].map((k) =>
@@ -3794,7 +3821,7 @@ window.__ModuleLoader__.load({
               'aria-expanded': activeModal?.kind === 'analytics' && activeModal.view === 'speed' ? 'true' : 'false',
               onClick: (e) => toggleAnalytics('speed', 'recent', 'recent', e),
             },
-              showSpd ? h('span', { className: `dqs-tier-${tier} dqs-strong${liveEstimate != null ? ' dqs-live' : ''}` }, `⚡${liveEstimate != null ? '≈' : ''}${formatTpsInt(liveTps)}t/s`) : null,
+              showSpd ? h('span', { className: `dqs-tier-${tier} dqs-strong${liveEstimate != null ? ' dqs-live' : ''}` }, quotaIcon('Gauge'), `${liveEstimate != null ? '≈' : ''}${formatTpsInt(liveTps)}t/s`) : null,
               showSpd && showTtft ? h('span', { className: 'dqs-dock-dot', 'aria-hidden': 'true' }, '·') : null,
               showTtft ? h('span', { className: 'dqs-muted' }, `${t('dock.ttftPrefix')}${formatCompactDuration(ttftAvgMs)}`) : null,
             ),
@@ -3819,7 +3846,7 @@ window.__ModuleLoader__.load({
               'aria-expanded': activeModal?.kind === 'analytics' && activeModal.view === 'tokens' && activeModal.scope === 'session' ? 'true' : 'false',
               onClick: (e) => toggleAnalytics('tokens', 'session', 'all', e),
             },
-              h('span', { className: 'dqs-dock-icon', 'aria-hidden': 'true' }, '💬'),
+              h('span', { className: 'dqs-dock-icon', 'aria-hidden': 'true' }, quotaIcon('Chat')),
               showSessTok ? h('span', { className: 'dqs-strong' }, `${inCompact}/${outCompact}`) : null,
               showSessTok && showCache ? h('span', { className: 'dqs-dock-dot', 'aria-hidden': 'true' }, '·') : null,
               showCache ? h('span', { className: 'dqs-muted' }, zhFlag ? `缓${cachePct}%` : `${cachePct}%`) : null,
@@ -3847,7 +3874,7 @@ window.__ModuleLoader__.load({
               title: `${tipParts.join(' | ')} — ${t('dock.activityTip')}`,
               onClick: (e) => toggleAnalytics('tools', 'session', 'all', e),
             },
-              h('span', { className: 'dqs-dock-icon', 'aria-hidden': 'true' }, '⏱'),
+              h('span', { className: 'dqs-dock-icon', 'aria-hidden': 'true' }, quotaIcon('Clock')),
               showCounts ? h('span', null, countText) : null,
               showCounts && showDur ? h('span', { className: 'dqs-dock-dot', 'aria-hidden': 'true' }, '·') : null,
               showDur ? h('span', { className: 'dqs-muted' }, durText) : null,
@@ -3865,7 +3892,7 @@ window.__ModuleLoader__.load({
               title: t('dock.todayTip'),
               onClick: (e) => toggleAnalytics('tokens', 'all', 'today', e),
             },
-              h('span', { className: 'dqs-dock-icon', 'aria-hidden': 'true' }, '📅'),
+              h('span', { className: 'dqs-dock-icon', 'aria-hidden': 'true' }, quotaIcon('Calendar')),
               h('span', { className: 'dqs-muted' }, t('dock.todayTag')),
               h('span', { className: 'dqs-strong' }, formatTokens(todayTokens, zhFlag)),
             ),
@@ -3882,7 +3909,7 @@ window.__ModuleLoader__.load({
               title: t('dock.totalTip'),
               onClick: (e) => toggleAnalytics('tokens', 'all', 'all', e),
             },
-              h('span', { className: 'dqs-dock-icon', 'aria-hidden': 'true' }, '📁'),
+              h('span', { className: 'dqs-dock-icon', 'aria-hidden': 'true' }, quotaIcon('FolderOpen')),
               h('span', { className: 'dqs-strong' }, formatTokens(allTokens, zhFlag)),
               allSessions > 0 ? h('span', { className: 'dqs-muted' }, `${allSessions}${t('dock.sessSuffix')}`) : null,
             ),
@@ -3900,7 +3927,7 @@ window.__ModuleLoader__.load({
               'aria-expanded': activeModal?.kind === 'analytics' && activeModal.view === 'tools' ? 'true' : 'false',
               onClick: (e) => toggleAnalytics('tools', 'session', 'all', e),
             },
-              h('span', { className: 'dqs-dock-icon', 'aria-hidden': 'true' }, '🔧'),
+              h('span', { className: 'dqs-dock-icon', 'aria-hidden': 'true' }, quotaIcon('Wrench')),
               h('span', { className: 'dqs-strong' }, String(toolCalls)),
               toolErrors > 0 ? h('span', { className: 'dqs-tier-high' }, `⊘${toolErrors}`) : null,
             ),
@@ -3929,7 +3956,7 @@ window.__ModuleLoader__.load({
                 'aria-label': t('an.gearTitle'),
                 'aria-expanded': activeModal?.kind === 'gear' ? 'true' : 'false',
                 onClick: toggleGear,
-              }, '⚙')
+              }, quotaIcon('Settings'))
             : null,
         ),
         activeModal?.kind === 'analytics' && activeModal.anchor?.isConnected
@@ -4068,13 +4095,12 @@ window.__ModuleLoader__.load({
       if (typeof estCost === 'number' && Number.isFinite(estCost) && estCost > 0) {
         parts.push(zhFlag ? `预估费用 ¥${estCost.toFixed(2)}` : `Est. ¥${estCost.toFixed(2)}`);
       }
-      if (endTs > 0) {
-        parts.push(`⏱ ${formatFullDateTimeSec(endTs, zhFlag)}`);
-      }
 
       return h('div', { className: 'dqs-turn-rate', 'data-dsh-turn-rate': String(turn) },
-        h('span', { className: `dqs-turn-bolt dqs-tier-${tierForTps(avgTps)}` }, '⚡'),
-        h('span', null, parts.join(' · ')),
+        h('span', { className: `dqs-turn-bolt dqs-tier-${tierForTps(avgTps)}` }, quotaIcon('Gauge')),
+        h('span', null, parts.join(' · '),
+          endTs > 0 ? h(Fragment, null, ' · ', quotaCaption('Clock', formatFullDateTimeSec(endTs, zhFlag))) : null,
+        ),
       );
     }
 
@@ -4308,7 +4334,7 @@ window.__ModuleLoader__.load({
         pendingConfirm
           ? h('div', { className: 'dqs-auto-confirm', role: 'alertdialog' },
               h('div', { className: 'dqs-auto-confirm-title' },
-                zhFlag ? '⚠ 二次确认：即将开启/更新自动使用重置卡' : '⚠ Confirm auto-redeem rule',
+                quotaCaption('WarningTriangle', zhFlag ? '二次确认：即将开启/更新自动使用重置卡' : 'Confirm auto-redeem rule'),
               ),
               h('div', { className: 'dqs-hint' },
                 zhFlag
@@ -4361,7 +4387,11 @@ window.__ModuleLoader__.load({
                 : h(Fragment, null,
                     history.slice(0, 12).map((item) =>
                       h('div', { key: item.id, className: 'dqs-auto-hist-row' },
-                        h('span', { className: item.ok ? 'dqs-tier-low' : 'dqs-tier-high' }, item.ok ? '✓' : '✗'),
+                        h('span', {
+                          className: item.ok ? 'dqs-tier-low' : 'dqs-tier-high',
+                          role: 'img',
+                          'aria-label': item.ok ? (zhFlag ? '成功' : 'Success') : (zhFlag ? '失败' : 'Failed'),
+                        }, quotaIcon(item.ok ? 'Check' : 'Close')),
                         h('span', { className: 'dqs-muted' }, formatDateTime(item.ts)),
                         h('span', { className: 'dqs-trunc' }, `${item.adapterName} · ${item.windowLabel} (${item.remainingPercent ?? '—'}% ≤ ${item.thresholdRemainingPct ?? '—'}%)`),
                         // The provider's reason, so a failing loop can be diagnosed from the list itself
@@ -5094,8 +5124,8 @@ window.__ModuleLoader__.load({
                     h('div', { className: 'dqs-dsh-sync-banner' },
                       h('div', { className: 'dqs-dsh-sync-title' },
                         zhFlag
-                          ? `✓ 已全量对接 DSH「设置 → 模型」（支持全部 ${state.thirdPartyCatalogCount} 个内置第三方提供商 + 4 种自定义模型 API 协议）`
-                          : `✓ Synced with DSH Settings → Models (all ${state.thirdPartyCatalogCount} built-in third-party providers + all 4 custom API protocols)`,
+                          ? quotaCaption('Check', `已全量对接 DSH「设置 → 模型」（支持全部 ${state.thirdPartyCatalogCount} 个内置第三方提供商 + 4 种自定义模型 API 协议）`)
+                          : quotaCaption('Check', `Synced with DSH Settings → Models (all ${state.thirdPartyCatalogCount} built-in third-party providers + all 4 custom API protocols)`),
                       ),
                       h('div', { className: 'dqs-hint' },
                         zhFlag
@@ -5183,10 +5213,10 @@ window.__ModuleLoader__.load({
                             ? h(Fragment, null,
                                 h('div', { className: 'dqs-test-out', 'data-ok': (testSnap.status === 'ok' || testSnap.status === 'telemetry') ? 'true' : 'false' },
                                   testSnap.status === 'ok'
-                                    ? `✓ ${formatPlanHeadline(testSnap)} — ${formatCompactQuota(testSnap, settings.quotaDisplayMode, zhFlag) || 'OK'}`
+                                    ? quotaCaption('Check', `${formatPlanHeadline(testSnap)} — ${formatCompactQuota(testSnap, settings.quotaDisplayMode, zhFlag) || 'OK'}`)
                                     : testSnap.status === 'telemetry'
-                                      ? `✓ ${formatPlanHeadline(testSnap)} — ${zhFlag ? '已连接（无公开余额接口，展示本机 DSH 实时用量）' : 'Connected (local DSH telemetry)'}`
-                                      : `⚠ [${testSnap.status}] ${zhFlag ? (testSnap.statusMessage || '') : (testSnap.statusMessageEn || testSnap.statusMessage || '')}`,
+                                      ? quotaCaption('Check', `${formatPlanHeadline(testSnap)} — ${zhFlag ? '已连接（无公开余额接口，展示本机 DSH 实时用量）' : 'Connected (local DSH telemetry)'}`)
+                                      : quotaCaption('WarningTriangle', `[${testSnap.status}] ${zhFlag ? (testSnap.statusMessage || '') : (testSnap.statusMessageEn || testSnap.statusMessage || '')}`),
                                 ),
                                 testSnap.issueReport ? h(IssueReportRow, { report: testSnap.issueReport, store, t }) : null,
                               )
@@ -5321,7 +5351,7 @@ window.__ModuleLoader__.load({
                                 'aria-expanded': showAllExtensible ? 'true' : 'false',
                                 onClick: () => setShowAllExtensible((v) => !v),
                               },
-                                `${showAllExtensible ? '▾' : '▸'} `,
+                                quotaIcon(showAllExtensible ? 'ChevronDown' : 'ChevronRight'), ' ',
                                 zhFlag
                                   ? `其他内置可扩展供应商（${extensibleAdapters.length} 个未在 DSH 配置，按需展开）`
                                   : `Other built-in extensible providers (${extensibleAdapters.length} unconfigured)`,
@@ -5398,7 +5428,7 @@ window.__ModuleLoader__.load({
                             className: 'dqs-mini-btn',
                             disabled: busy,
                             onClick: () => setCustomForm((prev) => ({ ...prev, ...p.patch })),
-                          }, `+ ${p.label}`),
+                          }, quotaCaption('Plus', p.label)),
                         ),
                       ),
 
@@ -5974,6 +6004,7 @@ window.__ModuleLoader__.load({
 .dqs-dock-text{
   display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
 }
+.dqs-icon{display:inline-block;vertical-align:-.16em;flex:none;pointer-events:none}
 .dqs-dock-icon{font-size:11px;opacity:.85}
 .dqs-dock-dot{opacity:.55;margin:0 1px}
 .dqs-live{animation:dqs-live-pulse 1.2s ease-in-out infinite}

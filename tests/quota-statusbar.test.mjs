@@ -1004,3 +1004,68 @@ test('Host apply() enforces credential allowlist, lossless JSON tool output, and
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test('dock and turn icons prefer DSH primitives and degrade per glyph or missing module', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const source = await fs.readFile(new URL('../client.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(source, /\p{Extended_Pictographic}/u);
+  let client;
+  const window = { __ModuleLoader__: { load: entry => { client = entry; } } };
+  runInNewContext(source, { window, document: { documentElement: { lang: 'en' } } });
+  const react = {
+    createElement(type, props, ...children) {
+      for (const key of ['title', 'aria-label']) {
+        if (props?.[key] != null) assert.equal(typeof props[key], 'string');
+      }
+      return { type, props, children };
+    },
+    useSyncExternalStore: (_, read) => read(), useMemo: read => read(),
+    useState: initial => [initial, () => {}], useCallback: fn => fn, useEffect() {},
+  };
+  const summary = {
+    session: { avgTps: 42, steps: 1, billedInput: 10, toolCalls: 1 },
+    today: { totalTokens: 10 }, all: { totalTokens: 20 },
+    sessionTurns: { 1: { avgTps: 42, endTs: 1700000000000 } },
+  };
+  const store = { keyFor: () => '', getSnapshot: () => ({
+    settings: { enabled: true, statusbarEnabled: true, turnRateLineEnabled: true,
+      dockItems: { speed: true, session: true, counts: true, today: true, total: true, tools: true } },
+    snapshots: {}, dockSummaryByKey: { 's|': summary },
+  }) };
+  const icons = { IconGaugeOutlineRegular() {}, IconGaugeOutlineMedium() {}, IconSettingsOutlineMedium() {} };
+  for (const available of [true, false]) {
+    const plugin = client.factory(id => {
+      if (id === 'react') return react;
+      if (id === 'react-dom') return {};
+      if (available && id === '@deepseek-ai/dsh-client-ui-primitives') return icons;
+      throw new Error(`Missing module: ${id}`);
+    });
+    const slots = {};
+    plugin.apply({ effect() {}, slots: {
+      inject(_, setup) { setup(); }, register({ id }, component) { slots[id] = component; },
+    } });
+    const dock = slots['quota-statusbar']({ store, sessionId: 's' });
+    const footer = slots['quota-turn-rate']({ store, sessionId: 's', turn: 1 });
+    const nodes = [];
+    function visit(node) {
+      if (Array.isArray(node)) return node.forEach(visit);
+      if (typeof node === 'string') assert.doesNotMatch(node, /\[object Object\]/);
+      if (!node?.children) return;
+      nodes.push(node);
+      visit(node.children);
+    }
+    visit([dock, footer]);
+    const gear = nodes.find(n => n.props?.className?.includes('dqs-dock-gear'));
+    assert.ok(gear.props['aria-label']);
+    assert.equal(gear.children[0].type, available ? icons.IconSettingsOutlineMedium : 'svg');
+    assert.equal(nodes.filter(n => n.type === icons.IconGaugeOutlineRegular).length, available ? 2 : 0);
+    const fallbacks = nodes.filter(n => n.type === 'svg');
+    assert.equal(fallbacks.length, available ? 6 : 9);
+    for (const svg of fallbacks) {
+      assert.equal(svg.props['aria-hidden'], 'true');
+      assert.equal(svg.props.focusable, 'false');
+      assert.equal(svg.props.stroke, 'currentColor');
+      assert.match(svg.children[0].props.d, /^M/);
+    }
+  }
+});
