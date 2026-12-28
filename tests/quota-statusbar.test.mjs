@@ -51,6 +51,76 @@ test('normalizeSettings sanitizes bounds, enforces QUOTA_ custom refs, and strip
   assert.ok(s.customAdapters[0].credentialRef.startsWith('QUOTA_CUSTOM_'));
 });
 
+
+async function previewClient(localStorage, React = {}, MutationObserver) {
+  const { runInNewContext } = await import('node:vm');
+  const source = await fs.readFile(new URL('../client.js', import.meta.url), 'utf8');
+  let client;
+  const window = { localStorage, __ModuleLoader__: { load({ factory }) { client = factory(() => React); } } };
+  runInNewContext(source.replace("inject: ['slots', 'locale'],",
+    "createDockDisplay, dockLayout, DockPreview, en, zh, inject: ['slots', 'locale'],"), { window, MutationObserver });
+  return client;
+}
+
+test('Dock gear defaults on, survives reload, can be restored and works without storage', async () => {
+  const data = new Map();
+  const { createDockDisplay } = await previewClient({ getItem: k => data.get(k), setItem: (k, v) => data.set(k, v) });
+  const display = createDockDisplay();
+  assert.equal(display.getSnapshot().gear, true);
+  const changes = [];
+  const stop = display.subscribe(() => changes.push(display.getSnapshot().gear));
+  display.setGear(false);
+  assert.equal(createDockDisplay().getSnapshot().gear, false);
+  stop();
+  display.setGear(true);
+  assert.deepEqual(changes, [false]);
+  assert.equal(createDockDisplay().getSnapshot().gear, true);
+  const memoryOnly = (await previewClient()).createDockDisplay();
+  memoryOnly.setGear(false);
+  assert.equal(memoryOnly.getSnapshot().gear, false);
+});
+
+test('Dock preview mirrors only dock controls and falls back to a localized layout on detach', async () => {
+  let live, effect, observer, disconnected = false;
+  const React = {
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    useSyncExternalStore: (_, read) => read(),
+    useState: () => [live, next => { live = next; }],
+    useEffect: fn => { effect = fn; },
+  };
+  class Observer {
+    constructor(read) { observer = read; }
+    observe() {}
+    disconnect() { disconnected = true; }
+  }
+  const { createDockDisplay, dockLayout, DockPreview, en, zh } = await previewClient(undefined, React, Observer);
+  const display = createDockDisplay();
+  const settings = { enabled: true, statusbarEnabled: true, chipPlacement: 'both', dockItems: { speed: true } };
+  const t = k => en[k];
+  const render = () => DockPreview({ display, settings, t });
+  const metric = { matches: () => true, textContent: '20 t/s' };
+  display.setDock({ children: [metric, { matches: () => false, textContent: 'popover' }] });
+  render();
+  const cleanup = effect();
+  assert.deepEqual([...live.labels], ['20 t/s']);
+  metric.textContent = '30 t/s';
+  observer();
+  assert.match(JSON.stringify(render()), /30 t\/s/);
+  cleanup();
+  assert.ok(disconnected);
+  display.setDock(null);
+  render().children[0].children[0].props.onChange({ currentTarget: { checked: false } });
+  assert.equal(display.getSnapshot().gear, false);
+  assert.match(JSON.stringify(render()), /Dock layout preview/);
+  assert.deepEqual([...dockLayout(settings, false, t)], ['Quota', en['item.speed']]);
+  settings.template = ' ${model} ';
+  assert.deepEqual([...dockLayout(settings, true, k => zh[k])], ['额度', '${model}', zh['an.gearTitle']]);
+  settings.statusbarEnabled = false;
+  assert.deepEqual([...dockLayout(settings, true, t)], ['Quota']);
+  settings.enabled = false;
+  assert.equal(dockLayout(settings, true, t).length, 0);
+});
+
 test('BigModel quota and subscription normalizers produce exact used/remaining and plan headline fields', () => {
   const quota = normalizeBigModelQuota({
     code: 200,

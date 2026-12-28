@@ -216,6 +216,11 @@ window.__ModuleLoader__.load({
       'sec.turnRateLineHint': '在每轮 AI 回复末尾显示本轮速度、首字延迟、输出/生成耗时、分段与峰值、会话均速及预估费用。',
       'sec.replaceNative': '替代 DSH 默认统计栏',
       'sec.replaceNativeHint': '开启后自动隐藏 DSH 默认统计胶囊与旧统计行，彻底消除底部拥挤。',
+      'sec.showGear': '显示底栏快捷设置按钮（此浏览器）',
+      'sec.livePreview': '底栏预览 · 当前会话',
+      'sec.layoutPreview': '底栏布局预览 · 实际显示取决于会话数据',
+      'sec.emptyDock': '当前没有可显示的底栏项目',
+      'sec.quotaChip': '额度',
       'sec.dockItems': '底部默认显示项（模板留空时生效）',
       'sec.dockItemsHint': '建议保持 3–4 项最清爽，其余项可随时在底部 ⚙ 快捷面板切换。',
       'sec.template': '自定义文本模板（${变量} 语法，留空使用交互胶囊栏）',
@@ -499,6 +504,11 @@ window.__ModuleLoader__.load({
       'sec.turnRateLineHint': 'Display model, turn tok/s, TTFT, output/duration, segments, peak/avg speed, and estimated cost below each completed reply.',
       'sec.replaceNative': 'Replace default DSH stats bar',
       'sec.replaceNativeHint': 'Shadow DSH default stats pills so the dock shows one clean, uncluttered bar.',
+      'sec.showGear': 'Show dock quick settings button in this browser',
+      'sec.livePreview': 'Dock preview · Current session',
+      'sec.layoutPreview': 'Dock layout preview · Actual items depend on session data',
+      'sec.emptyDock': 'No dock items to display',
+      'sec.quotaChip': 'Quota',
       'sec.dockItems': 'Default dock items (when template is empty)',
       'sec.dockItemsHint': 'Keep 3–4 items enabled for an airy dock; toggle anytime from the ⚙ button.',
       'sec.template': 'Custom text template (${variable} syntax, empty = interactive dock)',
@@ -1234,8 +1244,36 @@ window.__ModuleLoader__.load({
       return React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
     }
 
+    // Only the visibility flag is persisted. Never cache session readings in storage.
+    function createDockDisplay() {
+      const key = `${PLUGIN_ID}:showGear`;
+      let gear = true;
+      try { gear = window.localStorage.getItem(key) !== 'false'; } catch {}
+      let value = { gear, dock: null };
+      const listeners = new Set();
+      function update(next) {
+        value = next;
+        for (const notify of listeners) notify();
+      }
+      return {
+        getSnapshot: () => value,
+        subscribe(notify) {
+          listeners.add(notify);
+          return () => listeners.delete(notify);
+        },
+        setDock(dock) {
+          if (dock !== value.dock) update({ ...value, dock });
+        },
+        setGear(visible) {
+          try { window.localStorage.setItem(key, String(visible)); } catch {}
+          update({ ...value, gear: visible });
+        },
+      };
+    }
+
     class ClientQuotaStore {
       constructor() {
+        this.dockDisplay = createDockDisplay();
         this.listeners = new Set();
         this.state = {
           settingsLoaded: false,
@@ -3634,6 +3672,8 @@ window.__ModuleLoader__.load({
       const settings = state.settings;
       const items = settings.dockItems || DEFAULT_DOCK_ITEMS;
 
+      const display = React.useMemo(() => store.dockDisplay ?? createDockDisplay(), [store]);
+      const { gear } = React.useSyncExternalStore(display.subscribe, display.getSnapshot, display.getSnapshot);
       const settledNodes = useChat((s) => s?.legacy?.nodes);
       const usage = useProjection('tokenUsage');
       const projectedStats = useProjection('sessionStats');
@@ -3908,10 +3948,10 @@ window.__ModuleLoader__.load({
         }
       }
 
-      if (!showDockChip && pillNodes.length === 0 && !showStats) return null;
+      if (!showDockChip && pillNodes.length === 0 && !(showStats && gear)) return null;
 
       return h(Fragment, null,
-        h('div', { className: 'dqs-dock-wrap', 'data-dsh-quota-statusbar': 'true' },
+        h('div', { ref: display.setDock, className: 'dqs-dock-wrap', 'data-dsh-quota-statusbar': 'true' },
           showDockChip
             ? h(QuotaChip, { store, modelDirectories, sessionId, useProjection, t: tProp, placement: 'dock' })
             : null,
@@ -3922,7 +3962,7 @@ window.__ModuleLoader__.load({
             ),
           ),
           showStats
-            ? h('button', {
+            ? gear && h('button', {
                 type: 'button',
                 className: 'dqs-dock-btn dqs-dock-gear',
                 title: t('dock.gearTip'),
@@ -3945,7 +3985,7 @@ window.__ModuleLoader__.load({
               onClose: closeActiveModal,
             })
           : null,
-        activeModal?.kind === 'gear' && activeModal.anchor?.isConnected
+        gear && activeModal?.kind === 'gear' && activeModal.anchor?.isConnected
           ? h(QuickGearPopover, {
               anchorEl: activeModal.anchor,
               store,
@@ -4099,6 +4139,52 @@ window.__ModuleLoader__.load({
       compact: '${tps} tok/s | ${model} | 5h left ${remain5h} · 7d left ${remain7d}',
       perf: 'TTFT ${ttft}s · ${tps} tok/s | Cache ${cache}% | In ${input} · Out ${output} | ${turns}t/${steps}s',
     };
+
+    function dockLayout(settings, gear, t) {
+      const labels = [];
+      if (!settings.enabled) return labels;
+      if (['dock', 'both'].includes(settings.chipPlacement)) labels.push(t('sec.quotaChip'));
+      if (settings.statusbarEnabled) {
+        const template = (settings.template || '').trim();
+        if (template) labels.push(template);
+        else for (const key of Object.keys(DEFAULT_DOCK_ITEMS)) {
+          if (settings.dockItems[key]) labels.push(t(`item.${key}`));
+        }
+        if (gear) labels.push(t('an.gearTitle'));
+      }
+      return labels;
+    }
+
+    function DockPreview({ display, settings, t }) {
+      const { dock, gear } = React.useSyncExternalStore(display.subscribe, display.getSnapshot, display.getSnapshot);
+      const [live, setLive] = React.useState(null);
+      React.useEffect(() => {
+        if (!dock) {
+          setLive(null);
+          return;
+        }
+        // Mirror only our own top-level controls, not popovers, IDs or click targets.
+        const read = () => {
+          const labels = Array.from(dock.children)
+            .filter(el => el.matches('.dqs-chip-dock,.dqs-dock-btn'))
+            .map(el => el.textContent.trim() || el.getAttribute('aria-label')).filter(Boolean);
+          setLive({ dock, labels });
+        };
+        const observer = new MutationObserver(read);
+        observer.observe(dock, { childList: true, subtree: true, characterData: true });
+        read();
+        return () => observer.disconnect();
+      }, [dock]);
+      const current = dock && live?.dock === dock;
+      const labels = current ? live.labels : dockLayout(settings, gear, t);
+      return h(Fragment, null,
+        h('label', { className: 'dqs-gear-item' },
+          h('input', { type: 'checkbox', checked: gear, onChange: e => display.setGear(e.currentTarget.checked) }),
+          t('sec.showGear')),
+        h('div', { className: 'dqs-dock-preview' },
+          h('div', { className: 'dqs-hint' }, t(current ? 'sec.livePreview' : 'sec.layoutPreview')),
+          h('div', { className: 'dqs-dock-wrap' }, labels.length ? labels.join('  |  ') : t('sec.emptyDock'))));
+    }
 
     function BundleConfigCard(props) {
       return props.view === 'summary' ? null : h(SettingsCard, props);
@@ -4841,6 +4927,7 @@ window.__ModuleLoader__.load({
                       h('div', { className: 'dqs-copy' },
                         h('span', { className: 'dqs-label' }, t('sec.dockItems')),
                         h('span', { className: 'dqs-hint' }, t('sec.dockItemsHint')),
+                        h(DockPreview, { display: store.dockDisplay, settings, t }),
                         h('div', { className: 'dqs-check-grid' },
                           ['speed', 'ttft', 'session', 'cache', 'counts', 'durations', 'today', 'total', 'tools'].map((k) =>
                             h('label', { key: k, className: 'dqs-gear-item' },
@@ -5954,6 +6041,7 @@ window.__ModuleLoader__.load({
 .dqs-pop-note{opacity:.92}
 
 /* Uncluttered, clickable Dock Statusbar */
+.dqs-dock-preview{margin:5px 0;padding:8px 10px;border-radius:8px;overflow-wrap:anywhere;background:var(--dsw-alias-interactive-bg-hover)}
 .dqs-dock-wrap{
   display:inline-flex;align-items:center;flex-wrap:wrap;justify-content:center;
   gap:2px 3px;min-width:0;max-width:100%;
