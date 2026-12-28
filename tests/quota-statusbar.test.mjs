@@ -561,6 +561,24 @@ test('Custom relay protocols support NewAPI, OpenAI legacy billing fallback, Sub
   }
 });
 
+test('quota display controls require percentages; source help only accepts named references', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const source = await fs.readFile(new URL('../client.js', import.meta.url), 'utf8');
+  const start = source.indexOf('    function hasPercentQuota(');
+  const end = source.indexOf('    function QuotaPopover(', start);
+  assert.ok(start >= 0 && end > start);
+  const { hasPercentQuota, sourceHelp } = runInNewContext(
+    source.slice(start, end) + '\n({ hasPercentQuota, sourceHelp })');
+  const plan = { status: 'ok', windows: [{ usedPercent: 0, remainingPercent: 100 }] };
+  assert.equal(hasPercentQuota(plan), true);
+  assert.equal(hasPercentQuota({ ...plan, plan: { level: 'unlimited' } }), false);
+  assert.equal(hasPercentQuota({ ...plan, kind: 'balance' }), false);
+  assert.equal(hasPercentQuota({ ...plan, status: 'network_error' }), false);
+  assert.equal(hasPercentQuota({ ...plan, windows: [] }), false);
+  assert.match(sourceHelp('dsh (EXAMPLE_KEY)', 'Refresh', false), /EXAMPLE_KEY/);
+  assert.equal(sourceHelp('unexpected source', 'Refresh', false), 'Refresh');
+});
+
 test('All 42 DSH Third-Party Providers and all 4 Custom Model API protocols are supported seamlessly', async () => {
   const dir = await makeTempDir('dqs-all-dsh-');
   try {

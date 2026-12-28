@@ -1873,6 +1873,19 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function hasPercentQuota(snapshot) {
+      return snapshot?.status === 'ok' && snapshot.kind !== 'balance'
+        && snapshot.plan?.level !== 'unlimited' && Array.isArray(snapshot.windows)
+        && snapshot.windows.some(w => Number.isFinite(w?.usedPercent) && Number.isFinite(w?.remainingPercent));
+    }
+
+    function sourceHelp(source, note, zh) {
+      // Keep only the named credential reference, never an arbitrary source string.
+      const ref = /^(dsh|env) \(([A-Za-z0-9_.-]{1,96})\)$/.exec(source || '');
+      const origin = ref ? `${zh ? '凭据来源' : 'Credential source'}: ${ref[1]} · ${ref[2]}` : '';
+      return [origin, note].filter(Boolean).join('\n');
+    }
+
     function QuotaPopover({
       anchorEl,
       panelRef,
@@ -1891,6 +1904,7 @@ window.__ModuleLoader__.load({
       onRefresh,
     }) {
       const zhFlag = isZhLocale(t);
+      const [helpOpen, setHelpOpen] = React.useState(false);
       const [cycleTab, setCycleTab] = React.useState('5h');
       const [cycleState, setCycleState] = React.useState({ loading: false, error: '', data: null, loadedKey: '' });
 
@@ -1971,7 +1985,12 @@ window.__ModuleLoader__.load({
       const pl = snapshot?.plan;
       const headParts = [isTelemetry ? t('pop.telemetryTitle') : (isBalance ? t('pop.balanceTitle') : t('pop.planTitle'))];
       if (pl && (pl.productName || pl.version)) {
-        if (pl.productName) headParts.push(pl.productName);
+        if (pl.productName) {
+          const product = String(pl.productName);
+          headParts.push(pl.level === 'unlimited'
+            ? product.replace(/\s*[（(](?:无限令牌|无限额度|unlimited token)[）)]\s*$/i, '') || product
+            : product);
+        }
         if (pl.version) headParts.push(pl.version);
       } else if (snapshot?.adapterName) {
         headParts.push(snapshot.adapterName);
@@ -1987,6 +2006,8 @@ window.__ModuleLoader__.load({
         ? (snapshot?.note || t('pop.defaultNote'))
         : (snapshot?.noteEn || snapshot?.note || t('pop.defaultNote'));
 
+      const showNote = snapshot?.stale || snapshot?.status !== 'ok';
+      const help = sourceHelp(snapshot?.source, showNote ? '' : footerNote, zhFlag);
       const pinnedAdapterObj = !state.settings.autoFollowModel && state.settings.pinnedAdapterId
         ? state.adapters.find((a) => a.id === state.settings.pinnedAdapterId)
         : null;
@@ -2032,10 +2053,14 @@ window.__ModuleLoader__.load({
             ),
             h('div', { className: 'dqs-pop-head-right' },
               isPeekingOther ? h('span', { className: 'dqs-pop-source dqs-pop-preview-tag' }, t('pop.previewBadge')) : null,
-              snapshot?.source && snapshot.source !== 'none'
-                ? h('span', { className: 'dqs-pop-source' }, snapshot.source)
-                : null,
-              pinned
+              help ? h('button', {
+                type: 'button', className: 'dqs-pop-close dqs-source-help',
+                'aria-label': zhFlag ? '来源与刷新说明' : 'Source and refresh details',
+                title: help, onClick: () => setHelpOpen(v => !v), 'aria-expanded': helpOpen,
+              }, h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor',
+                strokeWidth: 1.4, strokeLinecap: 'round', 'aria-hidden': true },
+                h('circle', { cx: 8, cy: 8, r: 6.5 }), h('path', { d: 'M8 7v4M8 4.5v.1' }))) : null,
+              anchorEl
                 ? h('button', {
                     type: 'button',
                     className: 'dqs-pop-close',
@@ -2043,13 +2068,14 @@ window.__ModuleLoader__.load({
                     title: t('pop.close'),
                     onClick: () => {
                       onClose();
-                      if (anchorEl && typeof anchorEl.focus === 'function') anchorEl.focus();
+                      if (pinned && anchorEl && typeof anchorEl.focus === 'function') anchorEl.focus();
                     },
                   }, '×')
                 : null,
             ),
           ),
 
+          helpOpen && help ? h('div', { className: 'dqs-pop-note dqs-help-text' }, help) : null,
           autoRedeemOn
             ? h('div', { className: 'dqs-auto-banner', role: 'status' },
                 h('span', { className: 'dqs-auto-pill' }, t('pop.autoRedeemBadge')),
@@ -2090,7 +2116,9 @@ window.__ModuleLoader__.load({
               )
             : null,
 
-          snapshot?.status === 'ok' && Array.isArray(snapshot.windows) && snapshot.windows.length > 0
+          snapshot?.status === 'ok' && snapshot.plan?.level === 'unlimited'
+            ? h('div', { className: 'dqs-pop-notice' }, zhFlag ? '令牌不限额，不代表账户余额。' : 'Unlimited key, not an account balance.')
+            : snapshot?.status === 'ok' && Array.isArray(snapshot.windows) && snapshot.windows.length > 0
             ? h('div', { className: 'dqs-pop-grid' },
                 snapshot.windows.map((w) => {
                   const label = zhFlag ? w.label : (w.labelEn || w.label);
@@ -2368,8 +2396,9 @@ window.__ModuleLoader__.load({
                 })(),
           ),
 
+          h('div', { className: 'dqs-quota-bottom' },
           h('div', { className: 'dqs-pop-controls' },
-            h('div', { className: 'dqs-seg', role: 'group', 'aria-label': t('sec.displayMode') },
+            hasPercentQuota(snapshot) && h('div', { className: 'dqs-seg', role: 'group', 'aria-label': t('sec.displayMode') },
               [
                 ['used', t('pop.modeUsed')],
                 ['remaining', t('pop.modeRemaining')],
@@ -2420,7 +2449,8 @@ window.__ModuleLoader__.load({
                   snapshot.stale ? h('span', { className: 'dqs-tier-mid' }, t('pop.stale')) : null,
                 )
               : null,
-            h('div', { className: 'dqs-pop-note' }, footerNote),
+            showNote && footerNote ? h('div', { className: 'dqs-pop-note dqs-help-text' }, footerNote) : null,
+          ),
           ),
         ),
         document.body,
@@ -2543,6 +2573,9 @@ window.__ModuleLoader__.load({
         const shortName = snapshot.shortName || snapshot.adapterName || 'Quota';
         ariaSummary = `${shortName} ${formatCurrencyAmount(snapshot.balance.amount, snapshot.balance.currency)}`;
         bodyNode = h('span', { className: `dqs-tier-${tier}` }, ariaSummary);
+      } else if (snapshot.status === 'ok' && snapshot.plan?.level === 'unlimited') {
+        ariaSummary = zhFlag ? '令牌不限额' : 'Unlimited key';
+        bodyNode = h('span', { className: 'dqs-chip-muted' }, ariaSummary);
       } else if (snapshot && snapshot.status === 'ok' && Array.isArray(snapshot.windows) && snapshot.windows.length > 0) {
         const partsText = [];
         const winNodes = snapshot.windows.slice(0, 2).map((w, idx) => {
@@ -3472,7 +3505,7 @@ window.__ModuleLoader__.load({
     /* =========================================================================
      * 4. Quick Settings Gear Popover (right above ⚙ on bottom dock)
      * ======================================================================= */
-    function QuickGearPopover({ anchorEl, store, state, t, onClose }) {
+    function QuickGearPopover({ anchorEl, store, state, snapshot, t, onClose }) {
       const panelRef = React.useRef(null);
       const settings = state.settings;
       const items = settings.dockItems || DEFAULT_DOCK_ITEMS;
@@ -3571,7 +3604,7 @@ window.__ModuleLoader__.load({
               h('span', null, t('sec.hideExtStats')),
             ),
           ),
-          h('div', { className: 'dqs-gear-row' },
+          hasPercentQuota(snapshot) && h('div', { className: 'dqs-gear-row' },
             h('span', { className: 'dqs-hint' }, t('sec.displayMode')),
             h('div', { className: 'dqs-seg' },
               [
@@ -3947,6 +3980,7 @@ window.__ModuleLoader__.load({
           : null,
         activeModal?.kind === 'gear' && activeModal.anchor?.isConnected
           ? h(QuickGearPopover, {
+              snapshot,
               anchorEl: activeModal.anchor,
               store,
               state,
@@ -5950,7 +5984,11 @@ window.__ModuleLoader__.load({
   margin-top:9px;padding-top:8px;border-top:1px solid var(--dsw-alias-border-l2);
   color:var(--dsw-alias-label-tertiary);font-size:11.5px;line-height:1.5;
 }
-.dqs-pop-updated{margin-bottom:3px}
+.dqs-quota-bottom{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:11px;padding-top:9px;border-top:1px solid var(--dsw-alias-border-l2)}
+.dqs-quota-bottom .dqs-pop-controls,.dqs-quota-bottom .dqs-pop-footer{display:contents}
+.dqs-pop-updated{order:1;margin-left:auto;font-size:11.5px;white-space:nowrap;color:var(--dsw-alias-label-tertiary)}
+.dqs-help-text{order:2;white-space:pre-line;overflow-wrap:anywhere;flex-basis:100%;font-size:12px}
+.dqs-pop-controls .dqs-pop-select{max-width:none;flex:1 1 130px;min-width:0}
 .dqs-pop-note{opacity:.92}
 
 /* Uncluttered, clickable Dock Statusbar */
@@ -5983,6 +6021,9 @@ window.__ModuleLoader__.load({
 .dqs-dock-gear{padding:1px 4px;font-size:12px}
 
 /* Interactive Analytics Dashboard Popover */
+.dqs-an-header{position:relative;padding-right:32px}
+.dqs-an-header .dqs-pop-close{position:absolute;top:0;right:0}
+.dqs-an-header .dqs-an-views,.dqs-an-header .dqs-seg{flex-wrap:wrap}
 .dqs-an-header{
   display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;
   gap:8px;padding-bottom:10px;border-bottom:1px solid var(--dsw-alias-border-l2);
