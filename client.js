@@ -1235,6 +1235,31 @@ window.__ModuleLoader__.load({
       'customAdapters',
     ]);
 
+    // The host accepts writes only from loopback or the desktop app. Remote views
+    // overlay a small set of presentation fields; never persist the full settings.
+    const browserDisplayOnly=!!window.location && /^https?:$/.test(window.location.protocol) && !['localhost','127.0.0.1','[::1]'].includes(window.location.hostname);
+    const dockPrefsKey='dqs.remote-display.v1';
+    function displayPrefs(data){
+      const result={};
+      for(const key of ['statusbarEnabled','turnRateLineEnabled','replaceNativeStats','hideExternalStatsConfig'])if(typeof data?.[key]==='boolean')result[key]=data[key];
+      for(const [key,values] of Object.entries({speedDisplayMode:['average','latest'],quotaDisplayMode:['used','remaining','both'],chipPlacement:['hidden','both','dock','composer']}))if(values.includes(data?.[key]))result[key]=data[key];
+      if(typeof data?.template==='string')result.template=data.template.slice(0,600);
+      if(data?.dockItems)result.dockItems=Object.fromEntries(Object.keys(DEFAULT_DOCK_ITEMS).filter(k=>typeof data.dockItems[k]==='boolean').map(k=>[k,data.dockItems[k]]));
+      return result;
+    }
+    function loadDisplayPrefs(){
+      try{return browserDisplayOnly?displayPrefs(JSON.parse(window.localStorage.getItem(dockPrefsKey))):{}}catch{return {}}
+    }
+    function displayNotice(state) {
+      const zh = isZhFallback();
+      if (state.dockError) return h('span', { role: 'alert' }, zh ? '底栏设置未保存，请重试' : 'Dock settings not saved. Please retry.');
+      if (!browserDisplayOnly) return null;
+      const text = state.displayTemporary
+        ? (zh ? '仅本页生效，浏览器未能保存。' : 'Storage unavailable. Changes apply to this page only.')
+        : (zh ? '显示偏好仅保存在此浏览器。' : 'Display preferences apply to this browser only.');
+      return h('span', { className: 'dqs-hint' }, text);
+    }
+
     function mergeClientSettings(raw) {
       const s = raw && typeof raw === 'object' ? raw : {};
       return {
@@ -1416,12 +1441,13 @@ window.__ModuleLoader__.load({
       }
 
       async loadSettings() {
+        const revision = this.dockRevision;
         try {
           const res = await apiRequest('/settings');
           this.setState((prev) => ({
             ...prev,
             settingsLoaded: true,
-            settings: mergeClientSettings(res.settings),
+            settings: this.acceptSettings(res.settings, revision),
             defaultModel: res.defaultModel || prev.defaultModel,
             extraKeys: Array.isArray(res.extraKeys) && res.extraKeys.length ? res.extraKeys : prev.extraKeys,
           }));
@@ -1429,6 +1455,7 @@ window.__ModuleLoader__.load({
       }
 
       async loadAdapters() {
+        const revision = this.dockRevision;
         try {
           const res = await apiRequest('/adapters');
           this.setState((prev) => ({
@@ -1441,7 +1468,7 @@ window.__ModuleLoader__.load({
             dshConfiguredProviders: Array.isArray(res.dshConfiguredProviders) ? res.dshConfiguredProviders : [],
             thirdPartyCatalogCount: Number(res.thirdPartyCatalogCount) || 42,
             defaultModel: res.defaultModel || prev.defaultModel,
-            settings: res.settings ? mergeClientSettings(res.settings) : prev.settings,
+            settings: res.settings ? this.acceptSettings(res.settings, revision) : prev.settings,
           }));
           return res;
         } catch {
@@ -1449,13 +1476,64 @@ window.__ModuleLoader__.load({
         }
       }
 
+      // Apply clicks immediately, serialize writes, and discard stale settings from polls.
+      dockRevision=0;
+      dockSaving=false;
+      localDisplay=loadDisplayPrefs();
+      rememberDisplay(patch){
+        this.localDisplay={...this.localDisplay,...patch,dockItems:{...this.localDisplay.dockItems,...patch.dockItems}};
+        let temporary=false;
+        try{window.localStorage.setItem(dockPrefsKey,JSON.stringify(this.localDisplay))}catch{temporary=true}
+        const current=this.state.settings;
+        this.setState({settings:{...current,...this.localDisplay,dockItems:{...current.dockItems,...this.localDisplay.dockItems}},displayTemporary:temporary});
+        return this.state.settings;
+      }
+      acceptSettings(raw,revision){
+        const next=mergeClientSettings(raw);
+        if(browserDisplayOnly)return {...next,...this.localDisplay,dockItems:{...next.dockItems,...this.localDisplay.dockItems}};
+        if(this.dockSaving||revision!==this.dockRevision)next.dockItems=this.state.settings.dockItems;
+        return next;
+      }
+      async setMetric(k,value){
+        if(!Object.hasOwn(DEFAULT_DOCK_ITEMS,k)||!this.state.settingsLoaded)return;
+        if(browserDisplayOnly)return this.rememberDisplay({dockItems:{[k]:value}});
+        const prior=this.state.settings.dockItems;
+        this.dockRevision++;
+        this.setState({settings:{...this.state.settings,dockItems:{...prior,[k]:value}},dockError:false});
+        if(this.dockSaving)return;
+        this.dockSaving=true;
+        let confirmed=prior;
+        try{
+          for(;;){
+            const version=this.dockRevision, desired=this.state.settings.dockItems;
+            try{
+              const res=await apiRequest('/settings',{method:'POST',body:{settings:{dockItems:desired}}});
+              if(!res?.settings?.dockItems)throw Error('No settings acknowledgement');
+              confirmed=mergeClientSettings(res.settings).dockItems;
+              if(Object.keys(desired).some(key=>desired[key]!==confirmed[key]))throw Error('Not saved');
+            }catch{
+              if(version===this.dockRevision){
+                this.setState({settings:{...this.state.settings,dockItems:confirmed},dockError:true});
+                break;
+              }
+            }
+            if(version===this.dockRevision)break;
+          }
+        }finally{this.dockSaving=false;this.dockRevision++}
+      }
+
       async updateSettings(patch, opts = {}) {
+        if(browserDisplayOnly){
+          const local=displayPrefs(patch);
+          if(Object.keys(patch).length&&Object.keys(patch).every(k=>Object.hasOwn(local,k)))return this.rememberDisplay(local);
+        }
+        const revision=this.dockRevision;
         const payload = { settings: patch };
         if (opts && opts.autoRedeemConfirmed === true) {
           payload.autoRedeemConfirmed = true;
         }
         const res = await apiRequest('/settings', { method: 'POST', body: payload });
-        const nextSettings = mergeClientSettings(res.settings);
+        const nextSettings = this.acceptSettings(res.settings, revision);
         this.setState((prev) => ({
           ...prev,
           settingsLoaded: true,
@@ -1616,6 +1694,7 @@ window.__ModuleLoader__.load({
       }
 
       async fetchQuota(provider, model, adapterId = '', reason = 'poll') {
+        const revision = this.dockRevision;
         const key = this.keyFor(provider, model, adapterId);
         if (this.inflight.has(key) && reason !== 'manual') {
           return this.inflight.get(key);
@@ -1657,7 +1736,7 @@ window.__ModuleLoader__.load({
             this.setState((prev) => ({
               ...prev,
               settingsLoaded: true,
-              settings: res.settings ? mergeClientSettings(res.settings) : prev.settings,
+              settings: res.settings ? this.acceptSettings(res.settings, revision) : prev.settings,
               defaultModel: res.defaultModel || prev.defaultModel,
               snapshots: { ...prev.snapshots, [key]: nextSnap },
               loading: { ...prev.loading, [key]: false },
@@ -3648,7 +3727,7 @@ window.__ModuleLoader__.load({
         : { left: '-9999px', top: '-9999px', width: '290px', visibility: 'hidden' };
 
       const toggleItem = (key, checked) => {
-        void store.updateSettings({ dockItems: { ...items, [key]: checked } });
+        void store.setMetric(key, checked);
       };
 
       return ReactDOM.createPortal(
@@ -3664,6 +3743,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'dqs-pop-title' }, quotaCaption('Settings', t('an.gearTitle'))),
             h('button',{type:'button',className:'dqs-pop-close','aria-label':t('pop.close'),onClick:onClose},quotaIcon('Close',14)),
           ),
+          displayNotice(state),
           h('div', { className: 'dqs-gear-list' },
             h(WalletToggle),
             ['speed', 'ttft', 'session', 'cache', 'counts', 'durations', 'today', 'total', 'tools'].map((k) =>
@@ -3671,6 +3751,7 @@ window.__ModuleLoader__.load({
                 h('input', {
                   type: 'checkbox',
                   checked: Boolean(items[k]),
+                  disabled: !state.settingsLoaded,
                   onChange: (e) => toggleItem(k, e.currentTarget.checked),
                 }),
                 quotaIcon(metricIcons[k]), h('span', null, t(`item.${k}`)),
@@ -5129,6 +5210,7 @@ window.__ModuleLoader__.load({
                         h('span', { className: 'dqs-hint' }, t('sec.dockItemsHint')),
                         h(DockPreview,{store}),
                         h(WalletControls,{store}),
+                        displayNotice(state),
                         h('div', { className: 'dqs-check-grid' },
                           h(GearToggle),
                           ['speed', 'ttft', 'session', 'cache', 'counts', 'durations', 'today', 'total', 'tools'].map((k) =>
@@ -5136,8 +5218,8 @@ window.__ModuleLoader__.load({
                               h('input', {
                                 type: 'checkbox',
                                 checked: Boolean(dockItems[k]),
-                                disabled: busy,
-                                onChange: (e) => { void savePatch({ dockItems: { ...dockItems, [k]: e.currentTarget.checked } }); },
+                                disabled: !state.settingsLoaded,
+                                onChange: (e) => { void store.setMetric(k, e.currentTarget.checked); },
                               }),
                               quotaIcon(metricIcons[k]), h('span', null, t(`item.${k}`)),
                             ),
@@ -6438,6 +6520,10 @@ svg.dqs-chip-sep{width:1px;height:8px;flex:none;opacity:.33;pointer-events:none;
 .dqs-empty-sm{padding:12px 4px}
 
 /* Quick Gear Popover */
+@media (pointer:coarse){
+  .dqs-gear-list .dqs-gear-item,.dqs-check-grid .dqs-gear-item{min-height:34px;touch-action:manipulation}
+  .dqs-gear-pop .dqs-gear-list{gap:2px}
+}
 .dqs-gear-list{display:flex;flex-direction:column;gap:7px;margin-bottom:10px}
 .dqs-gear-item{display:flex;align-items:center;gap:7px;font-size:12.5px;color:var(--dsw-alias-label-primary);cursor:pointer}
 .dqs-gear-sep{height:1px;background:var(--dsw-alias-border-l2);margin:3px 0}
