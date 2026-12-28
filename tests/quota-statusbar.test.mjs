@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { runInNewContext } from 'node:vm';
 import { SettingsStore, normalizeSettings } from '../src/host/settings.js';
 import { normalizeBigModelQuota, normalizeBigModelSubscription } from '../src/host/adapters/zcode-bigmodel.js';
 import { QuotaRegistryService, HOVER_THROTTLE_MS } from '../src/host/adapters/registry.js';
@@ -14,6 +15,66 @@ import { apply as applyHost } from '../index.js';
 async function makeTempDir(prefix) {
   return fs.mkdtemp(path.join(os.tmpdir(), prefix));
 }
+
+test('turn footer accepts TurnLocation and legacy numeric turns for host and live readings', async () => {
+  const source = await fs.readFile(new URL('../client.js', import.meta.url), 'utf8');
+  let client;
+  const window = { __ModuleLoader__: { load: (entry) => { client = entry; } } };
+  runInNewContext(source, { window, document: { documentElement: { lang: 'en' } } });
+  const react = {
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    useSyncExternalStore: (_, read) => read(),
+    useMemo: (read) => read(),
+  };
+  const plugin = client.factory((id) => id === 'react' ? react : {});
+  let Footer;
+  plugin.apply({
+    effect() {},
+    slots: {
+      inject(name, setup) { if (name === 'conversation.chat.turnTail') setup(); },
+      register(_, component) { Footer = component; },
+    },
+  });
+  const sessionTurns = { 7: { model: 'example', segments: 1, avgTps: 42 } };
+  const store = { getSnapshot: () => ({
+    settings: { enabled: true, turnRateLineEnabled: true },
+    dockSummaryByKey: { 's|': { sessionTurns } },
+  }) };
+  const render = turn => Footer({ store, sessionId: 's', turn,
+    useChat: select => select({ legacy: { nodes: [{ kind: 'assistant', turn: 8 }] } }),
+  });
+  for (const id of [7, 8]) {
+    const result = render({ turn: id, status: 'closed' });
+    assert.equal(result?.props['data-dsh-turn-rate'], String(id));
+    assert.deepEqual(result, render(id));
+  }
+  assert.equal(render({ turn: 9 }), null);
+});
+
+test('enhanced client: only monetary snapshots become wallets and metrics toggle independently', async () => {
+  const raw = await fs.readFile(new URL('../client.js', import.meta.url), 'utf8');
+  const source = raw.replace("inject: ['slots', 'locale'],", 'balanceWallet, metricNodes,');
+  let entry;
+  const window = { __ModuleLoader__: { load: value => { entry = value; } } };
+  runInNewContext(source, { window, document: { documentElement: { lang: 'en' } } });
+  const react = { createElement: (type, props, ...children) => ({ type, props, children }) };
+  const plugin = entry.factory(id => id === 'react' ? react : {});
+  const sample = { status: 'ok', kind: 'balance', balance: { amount: 0, currency: 'USD' } };
+  assert.equal(plugin.balanceWallet(sample).amount, 0);
+  assert.equal(plugin.balanceWallet({ ...sample, kind: 'plan' }), null);
+  assert.equal(plugin.balanceWallet({ ...sample, status: 'network_error' }), null);
+  assert.equal(plugin.balanceWallet({ ...sample, balance: { amount: 'unknown' } }), null);
+  const keys = ['counts', 'speed', 'ttft', 'session', 'cache', 'durations'];
+  for (let mask = 0; mask < 64; mask++) {
+    const items = Object.fromEntries(keys.map((k, i) => [k, !!(mask & (1 << i))]));
+    const nodes = plugin.metricNodes({
+      settings: {}, items, showStats: true, t: key => key, derivedTools: { latestTps: 10 },
+      stats: { turns: 1, steps: 2, llmMs: 1000, ttftMs: 100, ttftSteps: 1 },
+      dockSummary: { session: { billedInput: 5, outputTokens: 10, cacheHitPercent: 0 } },
+    }, null, null, true);
+    assert.deepEqual(Array.from(nodes, n => n.props.key).sort(), keys.filter(k => items[k]).sort());
+  }
+});
 
 test('normalizeSettings sanitizes bounds, enforces QUOTA_ custom refs, and strips secret-looking extra keys', () => {
   const s = normalizeSettings({
@@ -1002,5 +1063,39 @@ test('Host apply() enforces credential allowlist, lossless JSON tool output, and
     if (prevDshHome === undefined) delete process.env.DSH_HOME;
     else process.env.DSH_HOME = prevDshHome;
     await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Custom analytics dates include both local days and exclude adjacent midnights', async () => {
+  const start = new Date(2024, 1, 29).getTime();
+  const next = new Date(2024, 2, 1).getTime();
+  const end = new Date(2024, 2, 2).getTime();
+  const events = [start - 1, start, next - 1, next, end - 1, end].flatMap((time, i) => [
+    { type: 'model/selection', time, data: { model: i % 2 ? 'A' : 'B' } },
+    { type: 'assistant/message', time, data: { turn: i + 1, usage: { outputTokens: 2 ** i } } },
+    { type: 'tool/result', time, data: { name: 'read' } },
+  ]);
+  const session = parseSessionEventsText([events.map((e) => JSON.stringify(e)).join('\n')], { sessionId: 'example' });
+  const svc = new SessionAnalyticsService({ now: () => end });
+  svc.ensureScanned = async () => {};
+  svc._allSessions = () => [session];
+  const query = (range, options) => svc.getAnalytics({ range, month: '2024-02', ...options });
+  const first = await query('dates:2024-02-29:2024-02-29');
+  const second = await query('dates:2024-03-01:2024-03-01');
+  const range = 'dates:2024-02-29:2024-03-01';
+  const both = await query(range);
+  assert.equal(both.appliedDates, range);
+  assert.equal(first.summary.totalTokens, 6);
+  assert.equal(second.summary.totalTokens, 24);
+  for (const key of ['totalTokens', 'requests', 'toolCalls']) {
+    assert.equal(both.summary[key], first.summary[key] + second.summary[key]);
+  }
+  assert.equal(both.summary.toolCalls, 4);
+  assert.deepEqual(both.dailySeries.map((d) => d.totalTokens), [6, 24]);
+  assert.deepEqual(both.calendarDays.map((d) => d.day), ['2024-02-29']);
+  assert.equal((await query(range, { models: ['A'] })).summary.totalTokens, 10);
+  assert.equal((await query(range, { scope: 'session', sessionId: 'other' })).summary.requests, 0);
+  for (const invalid of ['dates:2024-02-30:2024-03-01', 'dates:2024-03-01:2024-02-29', 'dates:2024-02-29:']) {
+    await assert.rejects(query(invalid), /Invalid date/);
   }
 });

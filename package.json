@@ -1,6 +1,6 @@
 {
   "name": "dsh-quota-statusbar",
-  "version": "0.9.3",
+  "version": "0.9.3-enhanced.1",
   "description": "Comprehensive quota, remaining allowance, and interactive status bar for DeepSeek Harness — inspired by dsh-statusbar-config and zcode-token-usage-statusbar. Live ZCode/BigModel & DeepSeek quota, all 42 DSH third-party providers, all 4 custom API protocols, NewAPI/Sub2API/CPA relays, Antigravity and reset-credit display, and clickable Speed/Token/Tool dashboards.",
   "type": "module",
   "icon": "icon.svg",
@@ -23,7 +23,8 @@
     "docs/preview.png",
     "icon.svg",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "ENHANCED.md"
   ],
   "scripts": {
     "check": "node --check index.js && node --check client.js && node --check src/host/settings.js && node --check src/host/auto-redeem.js && node --check src/host/peak-hours.js && node --check src/host/issue-report.js && node --check src/host/live-speed.js && node --check src/host/pricing.js && node --check src/host/analytics.js && node --check src/host/zcode-decrypt.js && node --check src/host/adapters/types.js && node --check src/host/adapters/antigravity.js && node --check src/host/adapters/local-tools.js && node --check src/host/adapters/zcode-bigmodel.js && node --check src/host/adapters/builtin-providers.js && node --check src/host/adapters/custom-http.js && node --check src/host/adapters/newapi.js && node --check src/host/billing-org.js && node --check src/host/billing-team.js && node --check src/host/adapters/dsh-dynamic.js && node --check src/host/adapters/registry.js",
@@ -38,6 +39,7 @@
       "platform": "web",
       "immediately": true,
       "inject": [
+        "@deepseek-ai/dsh-client-ui-primitives",
         "@deepseek-ai/dsh-client-locale",
         "@deepseek-ai/dsh-client-ui-renderer",
         "@deepseek-ai/dsh-client-ui-settings",
@@ -63,14 +65,15 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/spatxos/dsh-quota-statusbar.git"
+    "url": "git+https://github.com/0047ol/dsh-quota-statusbar.git"
   },
-  "homepage": "https://github.com/spatxos/dsh-quota-statusbar#readme",
+  "homepage": "https://github.com/0047ol/dsh-quota-statusbar/tree/enhanced#readme",
   "bugs": {
     "url": "https://github.com/spatxos/dsh-quota-statusbar/issues"
   },
   "engines": {
     "node": ">=22.15.0",
     "dsh": ">=0.2.2-rc.2"
-  }
+  },
+  "private": true
 }

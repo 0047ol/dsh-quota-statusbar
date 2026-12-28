@@ -1,4 +1,7 @@
-# dsh-quota-statusbar
+# dsh-quota-statusbar · Enhanced
+
+> **社区增强分支 / Community fork** · `0.9.3-enhanced.1` · [改动与验证说明 / Changes](ENHANCED.md)。基于 [spatxos 的原项目](https://github.com/spatxos/dsh-quota-statusbar)，未发布到 npm。下文为上游说明，其中的 npm 安装命令安装原版，不是本分支。
+
 
 <p align="center">
   <img src="assets/icon-180.png" width="96" height="96" alt="dsh-quota-statusbar icon" />
