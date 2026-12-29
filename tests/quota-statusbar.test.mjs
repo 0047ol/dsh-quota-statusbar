@@ -390,6 +390,41 @@ test('Custom analytics dates include both local days and exclude adjacent midnig
   }
 });
 
+test('Client date row validates the range inline and exposes stable date hooks', async () => {
+  const clientSource = await fs.readFile(new URL('../client.js', import.meta.url), 'utf8');
+  const start = clientSource.indexOf('    function localToday()');
+  const end = clientSource.indexOf('    function AnalyticsPopover(', start);
+  assert.ok(start >= 0 && end > start);
+  const vm = await import('node:vm');
+  const pad2 = n => String(n).padStart(2, '0');
+  const React = { useState: init => [typeof init === 'function' ? init() : init, () => {}] };
+  const h = (type, props, ...children) => ({ type, props: props || {}, children });
+  const { useDates, DateRow, localToday } = vm.runInNewContext(
+    clientSource.slice(start, end) + '\n({ localToday, useDates, DateRow })', { React, h, pad2 });
+  assert.match(localToday(), /^\d{4}-\d{2}-\d{2}$/);
+  const dates = useDates();
+  assert.equal(dates.valid, true);
+  assert.match(dates.range, /^dates:\d{4}-\d{2}-\d{2}:\d{4}-\d{2}-\d{2}$/);
+  const t = key => ({ 'an.from': 'From', 'an.to': 'To', 'an.singleDay': 'Single day', 'an.invalidDates': 'Check the date range' }[key] || key);
+  const find = (node, pred) => {
+    if (!node || typeof node !== 'object') return null;
+    if (pred(node)) return node;
+    for (const child of node.children || []) {
+      const found = find(child, pred);
+      if (found) return found;
+    }
+    return null;
+  };
+  const row = DateRow({ dates: { today: '2026-12-29', from: '2026-12-29', setFrom() {}, until: '', setUntil() {}, valid: true }, t });
+  assert.ok(find(row, n => n.props && n.props['data-dqs-from'] === ''));
+  assert.ok(find(row, n => n.props && n.props['data-dqs-until'] === ''));
+  assert.equal(find(row, n => n.props && n.props.role === 'alert'), null);
+  const bad = DateRow({ dates: { today: '2026-12-29', from: '2026-12-20', setFrom() {}, until: '2026-12-19', setUntil() {}, valid: false }, t });
+  const alert = find(bad, n => n.props && n.props.role === 'alert');
+  assert.ok(alert);
+  assert.ok(alert.children.includes('Check the date range'));
+});
+
 test('DeepSeek dual-credential routing works cleanly for both-configured, account-only, and apikey-only', async () => {
   const dir = await makeTempDir('dqs-deepseek-');
   try {

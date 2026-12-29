@@ -2792,21 +2792,25 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function useDates() {
+    function localToday() {
       const now = new Date();
-      const today = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
-      const [from, setFrom] = React.useState(today);
+      return `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
+    }
+
+    function useDates() {
+      const [from, setFrom] = React.useState(localToday);
       const [until, setUntil] = React.useState('');
-      const end = until || from;
-      const range = from && from <= end && end <= today ? `dates:${from}:${end}` : '';
-      return { today, from, setFrom, until, setUntil, range };
+      const today = localToday();
+      const valid = !!from && from <= today && (!until || (until >= from && until <= today));
+      const range = valid ? `dates:${from}:${until || from}` : '';
+      return { today, from, setFrom, until, setUntil, valid, range };
     }
 
     function DateRow({ dates, t }) {
-      const { today, from, setFrom, until, setUntil } = dates;
+      const { today, from, setFrom, until, setUntil, valid } = dates;
       return h('div', { className: 'dqs-dates' },
         h('label', null, t('an.from'), h('input', {
-          type: 'date', value: from, max: today, required: true,
+          type: 'date', value: from, max: today, required: true, 'data-dqs-from': '',
           onChange: (e) => {
             const value = e.currentTarget.value;
             setFrom(value);
@@ -2814,12 +2818,13 @@ window.__ModuleLoader__.load({
           },
         })),
         h('label', null, t('an.to'), h('input', {
-          type: 'date', value: until, min: from, max: today,
+          type: 'date', value: until, min: from, max: today, 'data-dqs-until': '',
           onChange: (e) => setUntil(e.currentTarget.value),
         })),
         until
           ? h('button', { type: 'button', className: 'dqs-mini-btn', onClick: () => setUntil('') }, t('an.singleDay'))
           : h('span', null, t('an.singleDay')),
+        !valid ? h('span', { role: 'alert' }, t('an.invalidDates')) : null,
       );
     }
 
@@ -5858,9 +5863,10 @@ window.__ModuleLoader__.load({
   background:var(--dsw-alias-bg-layer-3,transparent);
 }
 .dqs-cycle-tabs{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
-.dqs-dates,.dqs-dates label{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
-.dqs-dates{margin:8px 0;font-size:12px}
-.dqs-dates input{font:inherit;color:inherit;background:transparent;border:1px solid var(--dsw-alias-border-l2);border-radius:5px;padding:3px}
+.dqs-dates{display:flex;flex:1 0 100%;align-items:center;flex-wrap:wrap;gap:6px 9px;font-size:12px;color:var(--dsw-alias-label-secondary);margin:6px 0}
+.dqs-dates label{display:inline-flex;align-items:center;gap:5px}
+.dqs-dates input{background:transparent;border:1px solid var(--dsw-alias-border-l2);border-radius:6px;color:inherit;font:inherit;padding:3px 5px;max-width:135px}
+.dqs-dates [role=alert]{color:var(--dsw-alias-state-error-primary)}
 .dqs-cycle-tab{
   appearance:none;border:1px solid transparent;border-radius:6px;background:transparent;
   color:var(--dsw-alias-label-tertiary);font:inherit;font-size:11px;padding:2px 8px;cursor:pointer;
