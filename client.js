@@ -1637,21 +1637,52 @@ window.__ModuleLoader__.load({
     /* =========================================================================
      * Shared Portal Positioning Hook
      * ======================================================================= */
+    function readSafeAreaInsets() {
+      if (typeof document === 'undefined' || !document.body) return { top: 0, right: 0, bottom: 0, left: 0 };
+      const probe = document.createElement('div');
+      probe.style.cssText = 'position:fixed;left:-9999px;top:-9999px;visibility:hidden;pointer-events:none;'
+        + 'padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px)';
+      document.body.appendChild(probe);
+      const cs = getComputedStyle(probe);
+      const inset = {
+        top: parseFloat(cs.paddingTop) || 0, right: parseFloat(cs.paddingRight) || 0,
+        bottom: parseFloat(cs.paddingBottom) || 0, left: parseFloat(cs.paddingLeft) || 0,
+      };
+      probe.remove();
+      return inset;
+    }
+
     function useFloatingPosition(anchorEl, panelRef, desiredWidth, deps) {
       const [pos, setPos] = React.useState(null);
       React.useLayoutEffect(() => {
         if (!anchorEl) return;
         const updatePos = () => {
           const rect = anchorEl.getBoundingClientRect();
-          const vw = window.innerWidth;
-          const vh = window.innerHeight;
-          const width = Math.min(desiredWidth, vw - 24);
-          const height = panelRef.current ? panelRef.current.offsetHeight : 320;
+          // On touch devices the visual viewport (keyboard, pinch, dynamic browser bars)
+          // is smaller than the layout viewport; measure the visible area and keep the
+          // panel clear of the safe-area insets so it is never opened clipped.
+          const vv = window.visualViewport;
+          const vx = vv ? vv.offsetLeft : 0;
+          const vy = vv ? vv.offsetTop : 0;
+          const vw = vv ? vv.width : window.innerWidth;
+          const vh = vv ? vv.height : window.innerHeight;
+          const safe = readSafeAreaInsets();
+          const minLeft = vx + safe.left + 12;
+          const maxRight = vx + vw - safe.right - 12;
+          const minTop = vy + safe.top + 12;
+          const maxBottom = vy + vh - safe.bottom - 12;
+          const width = Math.max(0, Math.min(desiredWidth, maxRight - minLeft));
+          const maxHeight = Math.max(140, maxBottom - minTop);
+          const height = panelRef.current ? Math.min(panelRef.current.offsetHeight || 320, maxHeight) : Math.min(320, maxHeight);
           let left = rect.left + rect.width / 2 - width / 2;
-          left = Math.max(12, Math.min(vw - width - 12, left));
+          left = Math.max(minLeft, Math.min(maxRight - width, left));
           let top = rect.top - height - 10;
-          if (top < 12) top = Math.min(vh - height - 12, rect.bottom + 10);
-          setPos({ left: Math.round(left), top: Math.round(Math.max(12, top)), width: Math.round(width) });
+          if (top < minTop) {
+            const below = rect.bottom + 10;
+            top = below + height <= maxBottom ? below : Math.max(minTop, maxBottom - height);
+          }
+          top = Math.min(Math.max(top, minTop), maxBottom - height);
+          setPos({ left: Math.round(left), top: Math.round(top), width: Math.round(width), maxHeight: Math.round(maxHeight) });
         };
         updatePos();
         let ro = null;
@@ -1661,10 +1692,14 @@ window.__ModuleLoader__.load({
         }
         window.addEventListener('resize', updatePos);
         window.addEventListener('scroll', updatePos, true);
+        window.visualViewport?.addEventListener('resize', updatePos);
+        window.visualViewport?.addEventListener('scroll', updatePos);
         return () => {
           if (ro) ro.disconnect();
           window.removeEventListener('resize', updatePos);
           window.removeEventListener('scroll', updatePos, true);
+          window.visualViewport?.removeEventListener('resize', updatePos);
+          window.visualViewport?.removeEventListener('scroll', updatePos);
         };
       }, [anchorEl, panelRef, desiredWidth, ...deps]);
       return pos;
@@ -2027,7 +2062,7 @@ window.__ModuleLoader__.load({
         : (autoRedeemRule.windowScope === 'both' ? (zhFlag ? '双窗口(优先5时)' : 'both (5h first)') : (zhFlag ? '仅5小时窗口' : '5h only'));
 
       const style = pos
-        ? { left: `${pos.left}px`, top: `${pos.top}px`, width: `${pos.width}px`, visibility: 'visible' }
+        ? { left: `${pos.left}px`, top: `${pos.top}px`, width: `${pos.width}px`, maxHeight: `${pos.maxHeight}px`, visibility: 'visible' }
         : { left: '-9999px', top: '-9999px', width: '440px', visibility: 'hidden' };
 
       return ReactDOM.createPortal(
@@ -2053,10 +2088,11 @@ window.__ModuleLoader__.load({
             ),
             h('div', { className: 'dqs-pop-head-right' },
               isPeekingOther ? h('span', { className: 'dqs-pop-source dqs-pop-preview-tag' }, t('pop.previewBadge')) : null,
-              help ? h('button', {
-                type: 'button', className: 'dqs-pop-close dqs-source-help',
-                'aria-label': zhFlag ? '来源与刷新说明' : 'Source and refresh details',
-                title: help, onClick: () => setHelpOpen(v => !v), 'aria-expanded': helpOpen,
+            help ? h('button', {
+              type: 'button', className: 'dqs-pop-close dqs-info',
+              'aria-label': zhFlag ? '来源与刷新说明' : 'Source and refresh details',
+              title: help, onClick: () => setHelpOpen(v => !v),
+              'aria-expanded': helpOpen ? 'true' : 'false', 'aria-controls': 'dqs-info-panel',
               }, h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor',
                 strokeWidth: 1.4, strokeLinecap: 'round', 'aria-hidden': true },
                 h('circle', { cx: 8, cy: 8, r: 6.5 }), h('path', { d: 'M8 7v4M8 4.5v.1' }))) : null,
@@ -2075,7 +2111,7 @@ window.__ModuleLoader__.load({
             ),
           ),
 
-          helpOpen && help ? h('div', { className: 'dqs-pop-note dqs-help-text' }, help) : null,
+          helpOpen && help ? h('div', { id: 'dqs-info-panel', className: 'dqs-info-panel', role: 'note' }, help) : null,
           autoRedeemOn
             ? h('div', { className: 'dqs-auto-banner', role: 'status' },
                 h('span', { className: 'dqs-auto-pill' }, t('pop.autoRedeemBadge')),
@@ -2531,13 +2567,20 @@ window.__ModuleLoader__.load({
         }, 200);
       }, [clearCloseTimer, pinned]);
 
-      const handleEnter = React.useCallback(() => {
+      const handleEnter = React.useCallback((e) => {
+        // Touch taps synthesize mouse/pointer enter; only real hover opens the panel.
+        if (e && e.pointerType === 'touch') return;
         clearCloseTimer();
         setOpen(true);
         if (settings.hoverRefreshEnabled) {
           void store.fetchQuota(modelInfo.provider, modelInfo.model, effectiveAdapterId, 'hover');
         }
       }, [clearCloseTimer, settings.hoverRefreshEnabled, store, modelInfo.provider, modelInfo.model, effectiveAdapterId]);
+
+      const handleLeave = React.useCallback((e) => {
+        if (e && e.pointerType === 'touch') return;
+        scheduleHoverClose();
+      }, [scheduleHoverClose]);
 
       const handleClick = React.useCallback((e) => {
         e.preventDefault();
@@ -2645,8 +2688,8 @@ window.__ModuleLoader__.load({
           'aria-haspopup': 'dialog',
           'aria-label': `${t('chip.ariaPrefix')}${ariaSummary}${autoTip}`,
           title: `${ariaSummary}${chipUnsynced ? ` (${t('chip.unsynced')})` : ''}${autoTip}`,
-          onMouseEnter: handleEnter,
-          onMouseLeave: scheduleHoverClose,
+        onPointerEnter: handleEnter,
+        onPointerLeave: handleLeave,
           onClick: handleClick,
         },
           bodyNode,
@@ -2896,7 +2939,7 @@ window.__ModuleLoader__.load({
       if (!anchorEl || typeof document === 'undefined' || !document.body) return null;
 
       const style = pos
-        ? { left: `${pos.left}px`, top: `${pos.top}px`, width: `${pos.width}px`, visibility: 'visible' }
+        ? { left: `${pos.left}px`, top: `${pos.top}px`, width: `${pos.width}px`, maxHeight: `${pos.maxHeight}px`, visibility: 'visible' }
         : { left: '-9999px', top: '-9999px', width: '740px', visibility: 'hidden' };
 
       const summary = data?.summary || {};
@@ -3542,7 +3585,7 @@ window.__ModuleLoader__.load({
       if (!anchorEl || typeof document === 'undefined' || !document.body) return null;
 
       const style = pos
-        ? { left: `${pos.left}px`, top: `${pos.top}px`, width: `${pos.width}px`, visibility: 'visible' }
+        ? { left: `${pos.left}px`, top: `${pos.top}px`, width: `${pos.width}px`, maxHeight: `${pos.maxHeight}px`, visibility: 'visible' }
         : { left: '-9999px', top: '-9999px', width: '290px', visibility: 'hidden' };
 
       const toggleItem = (key, checked) => {
@@ -5988,6 +6031,20 @@ window.__ModuleLoader__.load({
 .dqs-quota-bottom .dqs-pop-controls,.dqs-quota-bottom .dqs-pop-footer{display:contents}
 .dqs-pop-updated{order:1;margin-left:auto;font-size:11.5px;white-space:nowrap;color:var(--dsw-alias-label-tertiary)}
 .dqs-help-text{order:2;white-space:pre-line;overflow-wrap:anywhere;flex-basis:100%;font-size:12px}
+.dqs-info{cursor:help}
+.dqs-info[aria-expanded="true"]{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
+.dqs-info-panel{
+  margin:0 0 10px;padding:8px 10px;border-radius:8px;
+  background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-secondary);
+  font-size:12px;line-height:1.55;overflow-wrap:anywhere;white-space:pre-wrap;
+  max-height:170px;overflow-y:auto;overscroll-behavior:contain;
+}
+@media (pointer:coarse){
+  .dqs-popover{overscroll-behavior:contain;-webkit-overflow-scrolling:touch}
+  .dqs-pop-close{width:32px;height:32px}
+  .dqs-seg-btn{min-height:32px}
+  .dqs-pop-refresh{min-height:36px}
+}
 .dqs-pop-controls .dqs-pop-select{max-width:none;flex:1 1 130px;min-width:0}
 .dqs-pop-note{opacity:.92}
 
