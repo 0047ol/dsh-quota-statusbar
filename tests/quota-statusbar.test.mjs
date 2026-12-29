@@ -495,6 +495,132 @@ test('menu fields handle keyboard, hover lock, controlled values and portal dism
   assert.deepEqual(changes, [['60', '60']]);
 });
 
+test('portal menu list outranks the quota popover even when the host injects its stylesheet last', async () => {
+  const source = await fs.readFile(new URL('../client.js', import.meta.url), 'utf8');
+  // DSH's Menu portal uses z-index:1100; the plugin popover uses 1200. The list
+  // must win by specificity/importance, not by stylesheet order.
+  assert.match(source, /\.dqs-popover,\.dqs-analytics-pop\{[^}]*z-index:1200/);
+  assert.match(source, /\.dqs-field-list\{[^}]*z-index:1301 !important/);
+});
+
+test('Floating popovers stay inside the visual viewport and safe-area insets', async () => {
+  const source = await fs.readFile(new URL('../client.js', import.meta.url), 'utf8');
+  const start = source.indexOf('    function readSafeAreaInsets()');
+  const end = source.indexOf('    async function copyTextToClipboard(', start);
+  assert.ok(start >= 0 && end > start);
+  const pos = {};
+  let cleanup = null;
+  const added = [];
+  const removed = [];
+  const probe = { style: { cssText: '' }, remove() {} };
+  const document = { body: { appendChild() {} }, createElement: () => probe };
+  const getComputedStyle = () => ({ paddingTop: '44px', paddingRight: '0px', paddingBottom: '34px', paddingLeft: '0px' });
+  const vv = {
+    offsetLeft: 0, offsetTop: 20, width: 390, height: 500,
+    addEventListener(type, fn) { added.push(['vv:' + type, fn]); },
+    removeEventListener(type, fn) { removed.push(['vv:' + type, fn]); },
+  };
+  const window = {
+    innerWidth: 800, innerHeight: 600, visualViewport: vv,
+    addEventListener(type, fn) { added.push(['win:' + type, fn]); },
+    removeEventListener(type, fn) { removed.push(['win:' + type, fn]); },
+  };
+  const React = {
+    useState: () => [pos, value => {
+      const next = typeof value === 'function' ? value(pos) : value;
+      for (const key of Object.keys(pos)) delete pos[key];
+      Object.assign(pos, next);
+    }],
+    useLayoutEffect: effect => { cleanup = effect(); },
+  };
+  const { readSafeAreaInsets, useFloatingPosition } = runInNewContext(
+    source.slice(start, end) + '\n({ readSafeAreaInsets, useFloatingPosition })',
+    { React, window, document, getComputedStyle });
+  assert.deepEqual({ ...readSafeAreaInsets() }, { top: 44, right: 0, bottom: 34, left: 0 });
+  const anchorEl = { getBoundingClientRect: () => ({ left: 200, top: 150, width: 60, height: 40, right: 260, bottom: 190 }) };
+  const panelRef = { current: { offsetHeight: 300 } };
+  assert.deepEqual({ ...useFloatingPosition(anchorEl, panelRef, 440, []) }, { left: 12, top: 174, width: 366, maxHeight: 398 });
+  const types = added.map(([type]) => type);
+  for (const type of ['win:resize', 'win:scroll', 'vv:resize', 'vv:scroll']) assert.ok(types.includes(type), type);
+  // A keyboard-like shrink of the visual viewport repositions and caps the panel.
+  vv.height = 350;
+  const onVvResize = added.find(([type]) => type === 'vv:resize')[1];
+  onVvResize();
+  assert.deepEqual({ ...pos }, { left: 12, top: 76, width: 366, maxHeight: 248 });
+  cleanup();
+  const removedTypes = removed.map(([type]) => type);
+  for (const type of ['win:resize', 'win:scroll', 'vv:resize', 'vv:scroll']) assert.ok(removedTypes.includes(type), type);
+});
+
+test('Touch help uses an inline disclosure and touch taps do not synthesize hover', async () => {
+  const source = await fs.readFile(new URL('../client.js', import.meta.url), 'utf8');
+  assert.match(source, /'aria-controls':\s*'dqs-info-panel'/);
+  assert.match(source, /id:\s*'dqs-info-panel',\s*className:\s*'dqs-info-panel',\s*role:\s*'note'/);
+  assert.match(source, /onPointerEnter:\s*handleEnter/);
+  assert.match(source, /onPointerLeave:\s*handleLeave/);
+  assert.match(source, /pointerType === 'touch'/);
+  assert.match(source, /@media \(pointer:coarse\)\{[\s\S]*?\.dqs-pop-close\{width:32px;height:32px\}/);
+});
+
+test('wallet click preference is shared by both entries and never written while opened', async () => {
+  const source = await fs.readFile(new URL('../client.js', import.meta.url), 'utf8');
+  const start = source.indexOf("    const walletClickKey='dqs.wallet.click.v1';");
+  const end = source.indexOf('    function walletName(', start);
+  assert.ok(start >= 0 && end > start);
+  const store = new Map();
+  let writes = 0;
+  const localStorage = {
+    getItem: key => store.has(key) ? store.get(key) : null,
+    setItem(key, value) { writes += 1; store.set(key, String(value)); },
+  };
+  const window = { localStorage, addEventListener(type, fn) { window[type] = fn; } };
+  const React = { useSyncExternalStore: (_subscribe, get) => get() };
+  const api = runInNewContext(
+    source.slice(start, end) + '\n({ walletChipClickAction, readWalletClickMode, useWalletClickMode, updateWalletClickMode, subscribeWalletClickMode, getWalletClickMode })',
+    { window, React });
+  // Reading/mounting the preference never rewrites it.
+  assert.equal(api.readWalletClickMode(), 'close');
+  assert.equal(api.useWalletClickMode(), 'close');
+  assert.equal(writes, 0);
+  // The action depends on whether the popover is visible (open), never on a hover pin.
+  assert.equal(api.walletChipClickAction('close', false), 'open');
+  assert.equal(api.walletChipClickAction('refresh', false), 'open');
+  assert.equal(api.walletChipClickAction('close', true), 'close');
+  assert.equal(api.walletChipClickAction('refresh', true), 'refresh');
+  const seen = [];
+  api.subscribeWalletClickMode(() => seen.push(api.getWalletClickMode()));
+  api.updateWalletClickMode('refresh');
+  assert.equal(writes, 1);
+  assert.equal(store.get('dqs.wallet.click.v1'), '"refresh"');
+  assert.equal(api.readWalletClickMode(), 'refresh');
+  assert.equal(api.useWalletClickMode(), 'refresh');
+  api.updateWalletClickMode('close');
+  assert.deepEqual(seen, ['refresh', 'close']);
+  // A change made from another browser tab reaches both entries through the same store.
+  store.set('dqs.wallet.click.v1', '"refresh"');
+  window.storage({ key: 'dqs.wallet.click.v1' });
+  assert.equal(api.getWalletClickMode(), 'refresh');
+  assert.deepEqual(seen, ['refresh', 'close', 'refresh']);
+});
+
+test('wallet button uses open-state clicks, and gear plus balance popover share the setting', async () => {
+  const source = await fs.readFile(new URL('../client.js', import.meta.url), 'utf8');
+  const clickStart = source.indexOf('      const handleClick = React.useCallback((e) => {');
+  const clickEnd = source.indexOf('}, [clearCloseTimer, closePopover, open, store', clickStart);
+  assert.ok(clickStart >= 0 && clickEnd > clickStart);
+  const click = source.slice(clickStart, clickEnd);
+  assert.match(click, /const action = walletChipClickAction\(readWalletClickMode\(\), open\);/);
+  assert.match(click, /if \(action === 'refresh'\) \{\s*setPinned\(true\);\s*void store\.fetchQuota\([^;]*'manual'\);/);
+  assert.match(click, /if \(action === 'close'\) \{\s*closePopover\(\);/);
+  assert.doesNotMatch(click, /if \(pinned\)/);
+  assert.equal((source.match(/const clickMode = useWalletClickMode\(\);/g) || []).length, 2);
+  assert.match(source, /'data-wallet-click-entry':'',className:'dqs-wallet-click-row'/);
+  assert.match(source, /'data-wallet-click-entry-mode':val/);
+  assert.match(source, /'data-wallet-click-mode': val/);
+  assert.match(source, /点击底栏余额时/);
+  assert.match(source, /弹窗已打开时/);
+});
+
 test('SessionAnalyticsService decodes multi-frame zstd logs and computes speed calendar, tokens, and tools', async () => {
   const dir = await makeTempDir('dqs-analytics-');
   const sessDir = path.join(dir, '--proj--', 'session-test-1');

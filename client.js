@@ -1824,21 +1824,52 @@ window.__ModuleLoader__.load({
     /* =========================================================================
      * Shared Portal Positioning Hook
      * ======================================================================= */
+    function readSafeAreaInsets() {
+      if (typeof document === 'undefined' || !document.body) return { top: 0, right: 0, bottom: 0, left: 0 };
+      const probe = document.createElement('div');
+      probe.style.cssText = 'position:fixed;left:-9999px;top:-9999px;visibility:hidden;pointer-events:none;'
+        + 'padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px)';
+      document.body.appendChild(probe);
+      const cs = getComputedStyle(probe);
+      const inset = {
+        top: parseFloat(cs.paddingTop) || 0, right: parseFloat(cs.paddingRight) || 0,
+        bottom: parseFloat(cs.paddingBottom) || 0, left: parseFloat(cs.paddingLeft) || 0,
+      };
+      probe.remove();
+      return inset;
+    }
+
     function useFloatingPosition(anchorEl, panelRef, desiredWidth, deps) {
       const [pos, setPos] = React.useState(null);
       React.useLayoutEffect(() => {
         if (!anchorEl) return;
         const updatePos = () => {
           const rect = anchorEl.getBoundingClientRect();
-          const vw = window.innerWidth;
-          const vh = window.innerHeight;
-          const width = Math.min(desiredWidth, vw - 24);
-          const height = panelRef.current ? panelRef.current.offsetHeight : 320;
+          // On touch devices the visual viewport (keyboard, pinch, dynamic browser bars)
+          // is smaller than the layout viewport; measure the visible area and keep the
+          // panel clear of the safe-area insets so it is never opened clipped.
+          const vv = window.visualViewport;
+          const vx = vv ? vv.offsetLeft : 0;
+          const vy = vv ? vv.offsetTop : 0;
+          const vw = vv ? vv.width : window.innerWidth;
+          const vh = vv ? vv.height : window.innerHeight;
+          const safe = readSafeAreaInsets();
+          const minLeft = vx + safe.left + 12;
+          const maxRight = vx + vw - safe.right - 12;
+          const minTop = vy + safe.top + 12;
+          const maxBottom = vy + vh - safe.bottom - 12;
+          const width = Math.max(0, Math.min(desiredWidth, maxRight - minLeft));
+          const maxHeight = Math.max(140, maxBottom - minTop);
+          const height = panelRef.current ? Math.min(panelRef.current.offsetHeight || 320, maxHeight) : Math.min(320, maxHeight);
           let left = rect.left + rect.width / 2 - width / 2;
-          left = Math.max(12, Math.min(vw - width - 12, left));
+          left = Math.max(minLeft, Math.min(maxRight - width, left));
           let top = rect.top - height - 10;
-          if (top < 12) top = Math.min(vh - height - 12, rect.bottom + 10);
-          setPos({ left: Math.round(left), top: Math.round(Math.max(12, top)), width: Math.round(width) });
+          if (top < minTop) {
+            const below = rect.bottom + 10;
+            top = below + height <= maxBottom ? below : Math.max(minTop, maxBottom - height);
+          }
+          top = Math.min(Math.max(top, minTop), maxBottom - height);
+          setPos({ left: Math.round(left), top: Math.round(top), width: Math.round(width), maxHeight: Math.round(maxHeight) });
         };
         updatePos();
         let ro = null;
@@ -1848,10 +1879,14 @@ window.__ModuleLoader__.load({
         }
         window.addEventListener('resize', updatePos);
         window.addEventListener('scroll', updatePos, true);
+        window.visualViewport?.addEventListener('resize', updatePos);
+        window.visualViewport?.addEventListener('scroll', updatePos);
         return () => {
           if (ro) ro.disconnect();
           window.removeEventListener('resize', updatePos);
           window.removeEventListener('scroll', updatePos, true);
+          window.visualViewport?.removeEventListener('resize', updatePos);
+          window.visualViewport?.removeEventListener('scroll', updatePos);
         };
       }, [anchorEl, panelRef, desiredWidth, ...deps]);
       return pos;
@@ -2076,9 +2111,12 @@ window.__ModuleLoader__.load({
       onInteractLock,
       onClose,
       onRefresh,
+      placement,
     }) {
       const zhFlag = isZhLocale(t);
       const [cycleTab, setCycleTab] = React.useState('5h');
+      const [infoOpen, setInfoOpen] = React.useState(false);
+      const clickMode = useWalletClickMode();
       const cycleDates=useDates();
       const [cycleState, setCycleState] = React.useState({ loading: false, error: '', data: null, loadedKey: '' });
 
@@ -2181,7 +2219,9 @@ window.__ModuleLoader__.load({
       const originHint=sourceRef ? `${zhFlag?'凭据来源':'Credential source'}：${sourceRef[1]==='dsh'?'DSH':(zhFlag?'环境变量':'Environment')} · ${sourceRef[2]}` : '';
       const showNote=!!(snapshot && (snapshot.stale || snapshot.status!=='ok'));
       const infoText=[originHint,!showNote&&footerNote].filter(Boolean).join('\n');
-      const infoButton=h('button',{type:'button',className:'dqs-pop-close dqs-info','aria-label':zhFlag?'来源与刷新说明':'Source and refresh details',title:quotaPrimitives?.Tooltip?undefined:infoText},quotaIcon('Info',15));
+      // Touch devices have no hover tooltip: the info control must also toggle an inline panel.
+      const InfoTip=window.matchMedia?.('(pointer: coarse)')?.matches?null:quotaPrimitives?.Tooltip;
+      const infoButton=h('button',{type:'button',className:'dqs-pop-close dqs-info','aria-label':zhFlag?'来源与刷新说明':'Source and refresh details','aria-expanded':infoOpen?'true':'false','aria-controls':'dqs-info-panel',title:InfoTip?undefined:infoText,onClick:()=>setInfoOpen(v=>!v)},quotaIcon('Info',15));
       const pinnedAdapterObj = !state.settings.autoFollowModel && state.settings.pinnedAdapterId
         ? state.adapters.find((a) => a.id === state.settings.pinnedAdapterId)
         : null;
@@ -2201,8 +2241,8 @@ window.__ModuleLoader__.load({
         : (autoRedeemRule.windowScope === 'both' ? (zhFlag ? '双窗口(优先5时)' : 'both (5h first)') : (zhFlag ? '仅5小时窗口' : '5h only'));
 
       const style = pos
-        ? { left: `${pos.left}px`, top: `${pos.top}px`, width: `${pos.width}px`, visibility: 'visible' }
-        : { left: '-9999px', top: '-9999px', width: '440px', visibility: 'hidden' };
+        ? { left: `${pos.left}px`, top: `${pos.top}px`, width: `${pos.width}px`, maxHeight: `${pos.maxHeight}px`, visibility: 'visible' }
+        : { left: '-9999px', top: '-9999px', width: '440px', maxHeight: 'calc(100vh - 24px)', visibility: 'hidden' };
 
       return ReactDOM.createPortal(
         h('div', {
@@ -2227,7 +2267,7 @@ window.__ModuleLoader__.load({
             ),
             h('div', { className: 'dqs-pop-head-right' },
               isPeekingOther ? h('span', { className: 'dqs-pop-source dqs-pop-preview-tag' }, t('pop.previewBadge')) : null,
-              infoText?(quotaPrimitives?.Tooltip?h(quotaPrimitives.Tooltip,{label:infoText,portal:true,side:'top',delayMs:220},infoButton):infoButton):null,
+              infoText?(InfoTip?h(InfoTip,{label:infoText,portal:true,side:'top',delayMs:220},infoButton):infoButton):null,
               h('button', {
                     type: 'button',
                     className: 'dqs-pop-close',
@@ -2241,6 +2281,28 @@ window.__ModuleLoader__.load({
 
             ),
           ),
+          infoText&&infoOpen
+            ? h('div',{id:'dqs-info-panel',className:'dqs-info-panel',role:'note'},infoText)
+            : null,
+
+          placement==='dock'
+            ? h('div',{'data-wallet-click-entry':'',className:'dqs-wallet-click-row'},
+                h('span',{className:'dqs-wallet-click-text'},
+                  h('span',{className:'dqs-wallet-click-label'},'点击底栏余额时'),
+                  h('span',{className:'dqs-hint'},'弹窗已打开时'),
+                ),
+                h('div',{className:'dqs-seg dqs-wallet-click-seg',role:'group','aria-label':'点击底栏余额时（弹窗已打开时）'},
+                  [['close','关闭弹窗'],['refresh','刷新并保留']].map(([val,lbl])=>
+                    h('button',{
+                      key:val,type:'button',className:'dqs-seg-btn',
+                      'data-wallet-click-entry-mode':val,
+                      'aria-pressed':clickMode===val?'true':'false',
+                      onClick:()=>updateWalletClickMode(val),
+                    },lbl),
+                  ),
+                ),
+              )
+            : null,
 
           autoRedeemOn
             ? h('div', { className: 'dqs-auto-banner', role: 'status' },
@@ -2696,7 +2758,9 @@ window.__ModuleLoader__.load({
         }, 200);
       }, [clearCloseTimer, pinned]);
 
-      const handleEnter = React.useCallback(() => {
+      const handleEnter = React.useCallback((e) => {
+        // Touch taps synthesize mouse/pointer enter; only real hover opens the panel.
+        if (e && e.pointerType === 'touch') return;
         clearCloseTimer();
         setOpen(true);
         if (settings.hoverRefreshEnabled) {
@@ -2704,14 +2768,32 @@ window.__ModuleLoader__.load({
         }
       }, [clearCloseTimer, settings.hoverRefreshEnabled, store, modelInfo.provider, modelInfo.model, effectiveAdapterId]);
 
+      const handleLeave = React.useCallback((e) => {
+        if (e && e.pointerType === 'touch') return;
+        scheduleHoverClose();
+      }, [scheduleHoverClose]);
+
       const handleClick = React.useCallback((e) => {
         e.preventDefault();
         e.stopPropagation();
         clearCloseTimer();
+        // Follow what is actually visible (open), not whether a desktop hover was pinned.
+        // A click while the panel is open either refreshes once and keeps it open (opt-in)
+        // or closes it without refreshing (default); only a closed panel is opened.
+        const action = walletChipClickAction(readWalletClickMode(), open);
+        if (action === 'refresh') {
+          setPinned(true);
+          void store.fetchQuota(modelInfo.provider, modelInfo.model, effectiveAdapterId, 'manual');
+          return;
+        }
+        if (action === 'close') {
+          closePopover();
+          return;
+        }
         setOpen(true);
         setPinned(true);
         void store.fetchQuota(modelInfo.provider, modelInfo.model, effectiveAdapterId, 'manual');
-      }, [clearCloseTimer, store, modelInfo.provider, modelInfo.model, effectiveAdapterId]);
+      }, [clearCloseTimer, closePopover, open, store, modelInfo.provider, modelInfo.model, effectiveAdapterId]);
 
       if (!shouldShow) return null;
 
@@ -2815,8 +2897,8 @@ window.__ModuleLoader__.load({
           'aria-haspopup': 'dialog',
           'aria-label': `${t('chip.ariaPrefix')}${ariaSummary}${autoTip}`,
           title: `${ariaSummary}${chipUnsynced ? ` (${t('chip.unsynced')})` : ''}${autoTip}`,
-          onMouseEnter: handleEnter,
-          onMouseLeave: scheduleHoverClose,
+          onPointerEnter: handleEnter,
+          onPointerLeave: handleLeave,
           onClick: handleClick,
         },
           bodyNode,
@@ -2846,6 +2928,7 @@ window.__ModuleLoader__.load({
               },
               onClose: closePopover,
               onRefresh: () => { void store.fetchQuota(modelInfo.provider, modelInfo.model, effectiveAdapterId, 'manual'); },
+              placement,
             })
           : null,
       );
@@ -3083,8 +3166,8 @@ window.__ModuleLoader__.load({
       if (!anchorEl || typeof document === 'undefined' || !document.body) return null;
 
       const style = pos
-        ? { left: `${pos.left}px`, top: `${pos.top}px`, width: `${pos.width}px`, visibility: 'visible' }
-        : { left: '-9999px', top: '-9999px', width: '740px', visibility: 'hidden' };
+        ? { left: `${pos.left}px`, top: `${pos.top}px`, width: `${pos.width}px`, maxHeight: `${pos.maxHeight}px`, visibility: 'visible' }
+        : { left: '-9999px', top: '-9999px', width: '740px', maxHeight: 'calc(100vh - 24px)', visibility: 'hidden' };
 
       const summary = data?.summary || {};
       const modelsBreakdown = data?.modelsBreakdown || [];
@@ -3689,6 +3772,7 @@ window.__ModuleLoader__.load({
      * ======================================================================= */
     function QuickGearPopover({ anchorEl, store, state, snapshot, t, onClose }) {
       const panelRef = React.useRef(null);
+      const clickMode = useWalletClickMode();
       const settings = state.settings;
       const items = settings.dockItems || DEFAULT_DOCK_ITEMS;
 
@@ -3723,8 +3807,8 @@ window.__ModuleLoader__.load({
       if (!anchorEl || typeof document === 'undefined' || !document.body) return null;
 
       const style = pos
-        ? { left: `${pos.left}px`, top: `${pos.top}px`, width: `${pos.width}px`, visibility: 'visible' }
-        : { left: '-9999px', top: '-9999px', width: '290px', visibility: 'hidden' };
+        ? { left: `${pos.left}px`, top: `${pos.top}px`, width: `${pos.width}px`, maxHeight: `${pos.maxHeight}px`, visibility: 'visible' }
+        : { left: '-9999px', top: '-9999px', width: '290px', maxHeight: 'calc(100vh - 24px)', visibility: 'hidden' };
 
       const toggleItem = (key, checked) => {
         void store.setMetric(key, checked);
@@ -3816,6 +3900,23 @@ window.__ModuleLoader__.load({
                   'aria-pressed': (settings.speedDisplayMode || 'latest') === val ? 'true' : 'false',
                   'data-active': (settings.speedDisplayMode || 'latest') === val ? 'true' : 'false',
                   onClick: () => { void store.updateSettings({ speedDisplayMode: val }); },
+                }, lbl),
+              ),
+            ),
+          ),
+          h('div', { className: 'dqs-gear-sep' }),
+          h('div', { 'data-wallet-settings': '', className: 'dqs-wallet-settings' },
+            h('div', { className: 'dqs-gear-section-title' }, '余额设置'),
+            h('div', { className: 'dqs-hint' }, '点击底栏余额时（弹窗已打开时）'),
+            h('div', { className: 'dqs-seg dqs-wallet-click-seg', role: 'group', 'aria-label': '点击底栏余额时（弹窗已打开时）' },
+              [['close', '关闭弹窗'], ['refresh', '刷新并保留']].map(([val, lbl]) =>
+                h('button', {
+                  key: val,
+                  type: 'button',
+                  className: 'dqs-seg-btn',
+                  'data-wallet-click-mode': val,
+                  'aria-pressed': clickMode === val ? 'true' : 'false',
+                  onClick: () => updateWalletClickMode(val),
                 }, lbl),
               ),
             ),
@@ -4575,6 +4676,43 @@ window.__ModuleLoader__.load({
       try{window.localStorage.setItem(displayKey,JSON.stringify(displayState))}catch{displayState.temporary=true}
       for(const fn of displayListeners)fn();
     }
+    const walletClickKey='dqs.wallet.click.v1';
+    let walletClickFallback='close';
+    function walletChipClickAction(mode, open){
+      if(!open)return 'open';
+      return mode==='refresh'?'refresh':'close';
+    }
+    function readWalletClickMode(){
+      try{const v=JSON.parse(window.localStorage.getItem(walletClickKey));if(v==='refresh'||v==='close')return v}catch{}
+      return walletClickFallback;
+    }
+    function writeWalletClickMode(mode){
+      const v=mode==='refresh'?'refresh':'close';
+      walletClickFallback=v;
+      try{window.localStorage.setItem(walletClickKey,JSON.stringify(v));return true}catch{return false}
+    }
+    // One in-memory value shared by the gear and the balance popover, kept in step with
+    // the browser preference. Nothing writes it on mount, so the user's choice is never reset.
+    let walletClickModeState=readWalletClickMode();
+    const walletClickModeListeners=new Set();
+    function subscribeWalletClickMode(fn){walletClickModeListeners.add(fn);return ()=>walletClickModeListeners.delete(fn)}
+    function getWalletClickMode(){return walletClickModeState}
+    function useWalletClickMode(){return React.useSyncExternalStore(subscribeWalletClickMode,getWalletClickMode,getWalletClickMode)}
+    function updateWalletClickMode(mode){
+      const v=mode==='refresh'?'refresh':'close';
+      const saved=writeWalletClickMode(v);
+      if(walletClickModeState!==v){walletClickModeState=v;for(const fn of walletClickModeListeners){try{fn()}catch{}}}
+      return saved;
+    }
+    try{
+      window.addEventListener('storage',e=>{
+        if(e.key!==walletClickKey)return;
+        const v=readWalletClickMode();
+        if(v===walletClickModeState)return;
+        walletClickModeState=v;
+        for(const fn of walletClickModeListeners){try{fn()}catch{}}
+      });
+    }catch{}
     function walletName(w){return w.name?.trim()||w.id}
     function walletCaption(d,w,model){
       const parts=[d.name&&walletName(w),walletAmount(w),d.model&&model,d.time&&w.updatedAt&&new Date(w.updatedAt*1000).toLocaleTimeString('zh-CN',{hour12:false}),w.stale&&'旧缓存'];
@@ -6340,6 +6478,25 @@ window.__ModuleLoader__.load({
 .dqs-pop-updated{white-space:nowrap;margin-left:auto;font-variant-numeric:tabular-nums}
 .dqs-pop-note{overflow-wrap:anywhere}
 .dqs-info{cursor:help}
+.dqs-info[aria-expanded="true"]{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
+.dqs-info-panel{
+  margin:0 0 10px;padding:8px 10px;border-radius:8px;
+  background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-secondary);
+  font-size:12px;line-height:1.55;overflow-wrap:anywhere;white-space:pre-wrap;
+  max-height:170px;overflow-y:auto;overscroll-behavior:contain;
+}
+.dqs-wallet-click-row{
+  display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 10px;
+  margin:0 0 10px;padding:8px 10px;border-radius:8px;
+  background:var(--dsw-alias-interactive-bg-hover);
+}
+.dqs-wallet-click-label{font-size:12px;font-weight:600;color:var(--dsw-alias-label-primary);white-space:nowrap}
+.dqs-wallet-click-text{display:inline-flex;flex-direction:column;gap:1px;min-width:0}
+.dqs-wallet-click-seg{display:flex;width:100%}
+.dqs-wallet-click-seg .dqs-seg-btn{flex:1 1 0;min-height:30px;padding:4px 8px}
+.dqs-wallet-click-row .dqs-wallet-click-seg{width:auto;flex:1 1 170px;min-width:150px}
+.dqs-wallet-settings{display:grid;gap:6px}
+.dqs-gear-section-title{font-size:12px;font-weight:600;color:var(--dsw-alias-label-primary)}
 
 /* Match the 12px optical space between readings at the native boundary. */
 [data-composer-dock]:has([data-dsh-quota-statusbar]:not(:empty)){column-gap:0}
@@ -6523,6 +6680,11 @@ svg.dqs-chip-sep{width:1px;height:8px;flex:none;opacity:.33;pointer-events:none;
 @media (pointer:coarse){
   .dqs-gear-list .dqs-gear-item,.dqs-check-grid .dqs-gear-item{min-height:34px;touch-action:manipulation}
   .dqs-gear-pop .dqs-gear-list{gap:2px}
+  .dqs-popover{overscroll-behavior:contain;-webkit-overflow-scrolling:touch}
+  .dqs-pop-close{width:32px;height:32px}
+  .dqs-seg-btn{min-height:32px}
+  .dqs-pop-refresh{min-height:36px}
+  .dqs-wallet-click-seg .dqs-seg-btn{min-height:36px}
 }
 .dqs-gear-list{display:flex;flex-direction:column;gap:7px;margin-bottom:10px}
 .dqs-gear-item{display:flex;align-items:center;gap:7px;font-size:12.5px;color:var(--dsw-alias-label-primary);cursor:pointer}
@@ -6595,7 +6757,9 @@ svg.dqs-chip-sep{width:1px;height:8px;flex:none;opacity:.33;pointer-events:none;
 .dqs-field-button>span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .dqs-field-button::after{content:'';flex:none;width:5px;height:5px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:translateY(-1px) rotate(45deg)}
 .dqs-field-button:disabled{cursor:default;opacity:.55}
-.dqs-field-list{max-width:calc(100vw - 24px);z-index:1301}
+/* DSH's Menu portal carries z-index:1100; keep the list above our 1200 popover
+   regardless of which stylesheet the host injects last. */
+.dqs-field-list{max-width:calc(100vw - 24px);z-index:1301 !important}
 .dqs-preset-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:8px}
 .dqs-var-chips{display:flex;flex-wrap:wrap;gap:5px;margin-top:8px}
 .dqs-var-chip{
