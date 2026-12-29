@@ -362,6 +362,14 @@ test('menu fields handle keyboard, hover lock, controlled values and portal dism
   assert.deepEqual(changes, [['60', '60']]);
 });
 
+test('portal menu list outranks the quota popover even when the host injects its stylesheet last', async () => {
+  const source = await fs.readFile(new URL('../client.js', import.meta.url), 'utf8');
+  // DSH's Menu portal uses z-index:1100; the plugin popover uses 1200. The list
+  // must win by specificity/importance, not by stylesheet order.
+  assert.match(source, /\.dqs-popover,\.dqs-analytics-pop\{[^}]*z-index:1200/);
+  assert.match(source, /\.dqs-field-list\{[^}]*z-index:1301 !important/);
+});
+
 test('SessionAnalyticsService decodes multi-frame zstd logs and computes speed calendar, tokens, and tools', async () => {
   const dir = await makeTempDir('dqs-analytics-');
   const sessDir = path.join(dir, '--proj--', 'session-test-1');

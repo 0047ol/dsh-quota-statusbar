@@ -6238,7 +6238,9 @@ window.__ModuleLoader__.load({
 .dqs-field-button>span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .dqs-field-button::after{content:'';flex:none;width:5px;height:5px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:translateY(-1px) rotate(45deg)}
 .dqs-field-button:disabled{cursor:default;opacity:.55}
-.dqs-field-list{max-width:calc(100vw - 24px);z-index:1301}
+/* DSH's Menu portal carries z-index:1100; keep the list above our 1200 popover
+   regardless of which stylesheet the host injects last. */
+.dqs-field-list{max-width:calc(100vw - 24px);z-index:1301 !important}
 .dqs-preset-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:8px}
 .dqs-var-chips{display:flex;flex-wrap:wrap;gap:5px;margin-top:8px}
 .dqs-var-chip{
