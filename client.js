@@ -132,6 +132,12 @@ window.__ModuleLoader__.load({
       'an.range30d': '30天',
       'an.rangeMonth': '本月',
       'an.rangeAll': '全部',
+      'an.rangeCustom': '自定义',
+      'an.from': '从',
+      'an.to': '至',
+      'an.singleDay': '仅当天',
+      'an.invalidDates': '请检查日期范围',
+      'an.datesUnavailable': '日期筛选尚未加载，请重启 DSH 后再试。',
       'an.modelFilter': '模型筛选',
       'an.selectedModels': '已选 {sel}/{total}',
       'an.avgSpeedHead': '平均速度 · {models} 模型 · {turns} 轮',
@@ -416,6 +422,12 @@ window.__ModuleLoader__.load({
       'an.range30d': '30d',
       'an.rangeMonth': 'Month',
       'an.rangeAll': 'All',
+      'an.rangeCustom': 'Custom',
+      'an.from': 'From',
+      'an.to': 'To',
+      'an.singleDay': 'Single day',
+      'an.invalidDates': 'Check the date range',
+      'an.datesUnavailable': 'Date filtering is unavailable. Restart DSH and try again.',
       'an.modelFilter': 'Models',
       'an.selectedModels': '{sel}/{total} selected',
       'an.avgSpeedHead': 'Avg speed · {models} models · {turns} turns',
@@ -1504,7 +1516,12 @@ window.__ModuleLoader__.load({
         if (month) qs.set('month', month);
         if (models.length) qs.set('models', models.join(','));
         if (Number(sinceMs) > 0) qs.set('sinceMs', String(Math.round(Number(sinceMs))));
-        return apiRequest(`/analytics?${qs.toString()}`, { timeoutMs: 20_000 });
+        const result = await apiRequest(`/analytics?${qs.toString()}`, { timeoutMs: 20_000 });
+        // Older hosts echo unknown ranges but return all-time totals.
+        if (range.startsWith('dates:') && result?.appliedDates !== range) {
+          throw new Error(createFallbackT()('an.datesUnavailable'));
+        }
+        return result;
       }
 
       async fetchQuota(provider, model, adapterId = '', reason = 'poll') {
@@ -1892,6 +1909,7 @@ window.__ModuleLoader__.load({
     }) {
       const zhFlag = isZhLocale(t);
       const [cycleTab, setCycleTab] = React.useState('5h');
+      const cycleDates = useDates();
       const [cycleState, setCycleState] = React.useState({ loading: false, error: '', data: null, loadedKey: '' });
 
       React.useEffect(() => {
@@ -1903,7 +1921,13 @@ window.__ModuleLoader__.load({
         const nowMs = Date.now();
         let sinceMs = 0;
         let range = 'all';
-        if (cycleTab === '5h') {
+        if (cycleTab === 'custom') {
+          range = cycleDates.range;
+          if (!range) {
+            setCycleState({ loading: false, error: t('an.invalidDates'), data: null, loadedKey: '' });
+            return;
+          }
+        } else if (cycleTab === '5h') {
           sinceMs = nowMs - 5 * 3600_000;
         } else if (cycleTab === '7d') {
           sinceMs = nowMs - 7 * 86_400_000;
@@ -1914,8 +1938,8 @@ window.__ModuleLoader__.load({
           sinceMs = d.getTime();
           range = 'month';
         }
-        const key = `${cycleTab}:${snapshot?.adapterId || ''}`;
-        setCycleState((prev) => ({ ...prev, loading: true, error: '' }));
+        const key = `${cycleTab}:${range}:${snapshot?.adapterId || ''}`;
+        setCycleState((prev) => ({ ...prev, data: prev.loadedKey === key ? prev.data : null, loading: true, error: '' }));
         void store.fetchAnalytics({ scope: 'all', range, sinceMs }).then((res) => {
           if (cancelled) return;
           setCycleState({ loading: false, error: '', data: res, loadedKey: key });
@@ -1924,7 +1948,7 @@ window.__ModuleLoader__.load({
           setCycleState({ loading: false, error: err?.message || t('pop.cycleError'), data: null, loadedKey: key });
         });
         return () => { cancelled = true; };
-      }, [cycleTab, snapshot?.adapterId, snapshot?.fetchedAt, store, t]);
+      }, [cycleTab, cycleDates.range, snapshot?.adapterId, snapshot?.fetchedAt, store, t]);
 
       React.useEffect(() => {
         if (pinned && panelRef.current && typeof panelRef.current.focus === 'function') {
@@ -2322,6 +2346,7 @@ window.__ModuleLoader__.load({
                 ['5h', t('pop.cycle5h')],
                 ['7d', t('pop.cycle7d')],
                 ['month', t('pop.cycleMonth')],
+                ['custom', t('an.rangeCustom')],
               ].map(([id, lbl]) =>
                 h('button', {
                   key: id,
@@ -2335,6 +2360,7 @@ window.__ModuleLoader__.load({
               ),
               cycleState.loading ? h('span', { className: 'dqs-cycle-loading' }, t('pop.cycleLoading')) : null,
             ),
+            cycleTab === 'custom' && h(DateRow, { dates: cycleDates, t }),
             cycleState.error
               ? h('div', { className: 'dqs-cycle-empty dqs-tier-high' }, cycleState.error)
               : (() => {
@@ -2766,6 +2792,42 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function localToday() {
+      const now = new Date();
+      return `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
+    }
+
+    function useDates() {
+      const [from, setFrom] = React.useState(localToday);
+      const [until, setUntil] = React.useState('');
+      const today = localToday();
+      const valid = !!from && from <= today && (!until || (until >= from && until <= today));
+      const range = valid ? `dates:${from}:${until || from}` : '';
+      return { today, from, setFrom, until, setUntil, valid, range };
+    }
+
+    function DateRow({ dates, t }) {
+      const { today, from, setFrom, until, setUntil, valid } = dates;
+      return h('div', { className: 'dqs-dates' },
+        h('label', null, t('an.from'), h('input', {
+          type: 'date', value: from, max: today, required: true, 'data-dqs-from': '',
+          onChange: (e) => {
+            const value = e.currentTarget.value;
+            setFrom(value);
+            if (until && value > until) setUntil('');
+          },
+        })),
+        h('label', null, t('an.to'), h('input', {
+          type: 'date', value: until, min: from, max: today, 'data-dqs-until': '',
+          onChange: (e) => setUntil(e.currentTarget.value),
+        })),
+        until
+          ? h('button', { type: 'button', className: 'dqs-mini-btn', onClick: () => setUntil('') }, t('an.singleDay'))
+          : h('span', null, t('an.singleDay')),
+        !valid ? h('span', { role: 'alert' }, t('an.invalidDates')) : null,
+      );
+    }
+
     function AnalyticsPopover({ anchorEl, initialView, initialScope, initialRange, sessionId, cwd, store, t, onClose }) {
       const panelRef = React.useRef(null);
       const zhFlag = isZhLocale(t);
@@ -2773,6 +2835,8 @@ window.__ModuleLoader__.load({
       const [view, setView] = React.useState(initialView || 'speed');
       const [scope, setScope] = React.useState(initialScope || 'all');
       const [range, setRange] = React.useState(initialRange || 'recent');
+      const dates = useDates();
+      const queryRange = range === 'custom' ? dates.range : range;
       const [month, setMonth] = React.useState(currentMonthStr);
       const [speedChartMode, setSpeedChartMode] = React.useState((initialRange || 'recent') === 'month' ? 'calendar' : 'trend');
       const [hoveredBar, setHoveredBar] = React.useState(null); // { item, rect }
@@ -2795,7 +2859,11 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         setExcludedModels(new Set());
         setHoveredBar(null);
-      }, [scope, range, month, sessionId]);
+      }, [scope, queryRange, month, sessionId]);
+
+      React.useEffect(() => {
+        if (range === 'custom' && dates.from) setMonth(dates.from.slice(0, 7));
+      }, [range, dates.from]);
 
       const selectedModelList = React.useMemo(() => {
         if (!data || !Array.isArray(data.availableModels) || excludedModels.size === 0) return [];
@@ -2807,11 +2875,18 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => {
         let cancelled = false;
+        if (!queryRange) {
+          setData(null);
+          setLoading(false);
+          setError(t('an.invalidDates'));
+          return;
+        }
+        setData((prev) => prev?.range === queryRange ? prev : null);
         setLoading(true);
         setError('');
         void store.fetchAnalytics({
           scope,
-          range,
+          range: queryRange,
           sessionId,
           cwd,
           month,
@@ -2829,7 +2904,7 @@ window.__ModuleLoader__.load({
           }
         });
         return () => { cancelled = true; };
-      }, [store, scope, range, sessionId, cwd, month, selectedModelsKey, reloadNonce, t]);
+      }, [store, scope, queryRange, sessionId, cwd, month, selectedModelsKey, reloadNonce, t]);
 
       React.useEffect(() => {
         if (panelRef.current && typeof panelRef.current.focus === 'function') {
@@ -3115,6 +3190,7 @@ window.__ModuleLoader__.load({
                   ['30d', t('an.range30d')],
                   ['month', t('an.rangeMonth')],
                   ['all', t('an.rangeAll')],
+                  ['custom', t('an.rangeCustom')],
                 ].map(([rg, lbl]) =>
                   h('button', {
                     key: rg,
@@ -3124,8 +3200,9 @@ window.__ModuleLoader__.load({
                     'data-active': range === rg ? 'true' : 'false',
                     onClick: () => {
                       setRange(rg);
+                      if (range === 'custom' && rg !== 'custom') setMonth(currentMonthStr());
                       if (rg === 'month') setSpeedChartMode('calendar');
-                      else if (rg === 'recent' || rg === 'today' || rg === '7d' || rg === '30d') setSpeedChartMode('trend');
+                      else if (rg === 'recent' || rg === 'today' || rg === '7d' || rg === '30d' || rg === 'custom') setSpeedChartMode('trend');
                     },
                   }, lbl),
                 ),
@@ -3141,6 +3218,8 @@ window.__ModuleLoader__.load({
               }, '×'),
             ),
           ),
+
+          range === 'custom' && h(DateRow, { dates, t }),
 
           // Model Filter Pills Row (for Speed & Token views)
           view !== 'tools' && availableModels.length > 0
@@ -5786,6 +5865,10 @@ window.__ModuleLoader__.load({
   background:var(--dsw-alias-bg-layer-3,transparent);
 }
 .dqs-cycle-tabs{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+.dqs-dates{display:flex;flex:1 0 100%;align-items:center;flex-wrap:wrap;gap:6px 9px;font-size:12px;color:var(--dsw-alias-label-secondary);margin:6px 0}
+.dqs-dates label{display:inline-flex;align-items:center;gap:5px}
+.dqs-dates input{background:transparent;border:1px solid var(--dsw-alias-border-l2);border-radius:6px;color:inherit;font:inherit;padding:3px 5px;max-width:135px}
+.dqs-dates [role=alert]{color:var(--dsw-alias-state-error-primary)}
 .dqs-cycle-tab{
   appearance:none;border:1px solid transparent;border-radius:6px;background:transparent;
   color:var(--dsw-alias-label-tertiary);font:inherit;font-size:11px;padding:2px 8px;cursor:pointer;
@@ -6001,6 +6084,7 @@ window.__ModuleLoader__.load({
   color:var(--dsw-alias-label-primary);
 }
 .dqs-an-filters{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.dqs-an-filters .dqs-seg{flex-wrap:wrap}
 .dqs-an-flabel{font-size:11.5px;color:var(--dsw-alias-label-tertiary)}
 .dqs-an-modelbar{
   display:flex;align-items:center;gap:8px;flex-wrap:wrap;

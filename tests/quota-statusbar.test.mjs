@@ -392,6 +392,75 @@ test('SessionAnalyticsService decodes multi-frame zstd logs and computes speed c
   }
 });
 
+test('Custom analytics dates include both local days and exclude adjacent midnights', async () => {
+  const start = new Date(2024, 1, 29).getTime();
+  const next = new Date(2024, 2, 1).getTime();
+  const end = new Date(2024, 2, 2).getTime();
+  const events = [start - 1, start, next - 1, next, end - 1, end].flatMap((time, i) => [
+    { type: 'model/selection', time, data: { model: i % 2 ? 'A' : 'B' } },
+    { type: 'assistant/message', time, data: { turn: i + 1, usage: { outputTokens: 2 ** i } } },
+    { type: 'tool/result', time, data: { name: 'read' } },
+  ]);
+  const session = parseSessionEventsText([events.map((e) => JSON.stringify(e)).join('\n')], { sessionId: 'example' });
+  const svc = new SessionAnalyticsService({ now: () => end });
+  svc.ensureScanned = async () => {};
+  svc._allSessions = () => [session];
+  const query = (range, options) => svc.getAnalytics({ range, month: '2024-02', ...options });
+  const first = await query('dates:2024-02-29:2024-02-29');
+  const second = await query('dates:2024-03-01:2024-03-01');
+  const range = 'dates:2024-02-29:2024-03-01';
+  const both = await query(range);
+  assert.equal(both.appliedDates, range);
+  assert.equal(first.summary.totalTokens, 6);
+  assert.equal(second.summary.totalTokens, 24);
+  for (const key of ['totalTokens', 'requests', 'toolCalls']) {
+    assert.equal(both.summary[key], first.summary[key] + second.summary[key]);
+  }
+  assert.equal(both.summary.toolCalls, 4);
+  assert.deepEqual(both.dailySeries.map((d) => d.totalTokens), [6, 24]);
+  assert.deepEqual(both.calendarDays.map((d) => d.day), ['2024-02-29']);
+  assert.equal((await query(range, { models: ['A'] })).summary.totalTokens, 10);
+  assert.equal((await query(range, { scope: 'session', sessionId: 'other' })).summary.requests, 0);
+  for (const invalid of ['dates:2024-02-30:2024-03-01', 'dates:2024-03-01:2024-02-29', 'dates:2024-02-29:']) {
+    await assert.rejects(query(invalid), /Invalid date range/);
+  }
+});
+
+test('Client date row validates the range inline and exposes stable date hooks', async () => {
+  const clientSource = await fs.readFile(new URL('../client.js', import.meta.url), 'utf8');
+  const start = clientSource.indexOf('    function localToday()');
+  const end = clientSource.indexOf('    function AnalyticsPopover(', start);
+  assert.ok(start >= 0 && end > start);
+  const vm = await import('node:vm');
+  const pad2 = n => String(n).padStart(2, '0');
+  const React = { useState: init => [typeof init === 'function' ? init() : init, () => {}] };
+  const h = (type, props, ...children) => ({ type, props: props || {}, children });
+  const { useDates, DateRow, localToday } = vm.runInNewContext(
+    clientSource.slice(start, end) + '\n({ localToday, useDates, DateRow })', { React, h, pad2 });
+  assert.match(localToday(), /^\d{4}-\d{2}-\d{2}$/);
+  const dates = useDates();
+  assert.equal(dates.valid, true);
+  assert.match(dates.range, /^dates:\d{4}-\d{2}-\d{2}:\d{4}-\d{2}-\d{2}$/);
+  const t = key => ({ 'an.from': 'From', 'an.to': 'To', 'an.singleDay': 'Single day', 'an.invalidDates': 'Check the date range' }[key] || key);
+  const find = (node, pred) => {
+    if (!node || typeof node !== 'object') return null;
+    if (pred(node)) return node;
+    for (const child of node.children || []) {
+      const found = find(child, pred);
+      if (found) return found;
+    }
+    return null;
+  };
+  const row = DateRow({ dates: { today: '2026-12-29', from: '2026-12-29', setFrom() {}, until: '', setUntil() {}, valid: true }, t });
+  assert.ok(find(row, n => n.props && n.props['data-dqs-from'] === ''));
+  assert.ok(find(row, n => n.props && n.props['data-dqs-until'] === ''));
+  assert.equal(find(row, n => n.props && n.props.role === 'alert'), null);
+  const bad = DateRow({ dates: { today: '2026-12-29', from: '2026-12-20', setFrom() {}, until: '2026-12-19', setUntil() {}, valid: false }, t });
+  const alert = find(bad, n => n.props && n.props.role === 'alert');
+  assert.ok(alert);
+  assert.ok(alert.children.includes('Check the date range'));
+});
+
 test('DeepSeek dual-credential routing works cleanly for both-configured, account-only, and apikey-only', async () => {
   const dir = await makeTempDir('dqs-deepseek-');
   try {
