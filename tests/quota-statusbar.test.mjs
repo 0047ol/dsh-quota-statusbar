@@ -1160,6 +1160,18 @@ test('dock and turn icons prefer DSH primitives and degrade per glyph or missing
       visit(node.children);
     }
     visit([dock, footer]);
+    const keys = ['speed', 'ttft', 'counts', 'durations', 'session', 'cache'];
+    const full = { ...summary, session: { ...summary.session, avgTtftMs: 200, cacheHitPercent: 0, llmMs: 550 } };
+    for (let mask = 0; mask < 64; mask++) {
+      const dockItems = Object.fromEntries(keys.map((key, i) => [key, Boolean(mask & (1 << i))]));
+      const state = { ...store.getSnapshot(), dockSummaryByKey: { 's|': full } };
+      state.settings = { ...state.settings, dockItems };
+      const start = nodes.length;
+      visit(slots['quota-statusbar']({ store: { ...store, getSnapshot: () => state }, sessionId: 's' }));
+      const buttons = nodes.splice(start).filter(n => n.props?.['data-dqs-metric']);
+      assert.deepEqual(buttons.map(n => n.props['data-dqs-metric']).sort(), keys.filter(k => dockItems[k]).sort());
+      for (const button of buttons) assert.ok(button.props['aria-label']);
+    }
     const gear = nodes.find(n => n.props?.className?.includes('dqs-dock-gear'));
     assert.ok(gear.props['aria-label']);
     assert.equal(gear.children[0].type, available ? icons.IconSettingsOutlineMedium : 'svg');

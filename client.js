@@ -22,7 +22,15 @@ window.__ModuleLoader__.load({
     // DSH theme sprite first. Older clients and missing glyphs use the same 16px stroke grid.
     let quotaPrimitives;
     try { quotaPrimitives = require('@deepseek-ai/dsh-client-ui-primitives'); } catch { /* older DSH */ }
+    const metricIcons = {
+      counts: 'Gauge', speed: 'Bolt', ttft: 'AlarmClock', session: 'Transfer', cache: 'Database',
+      durations: 'Clock', today: 'Calendar', total: 'FolderOpen', tools: 'Wrench',
+    };
     const quotaPaths = {
+      Database:'M2 4a6 2.5 0 1 0 12 0a6 2.5 0 1 0-12 0M2 4v8a6 2.5 0 0 0 12 0V4M2 8a6 2.5 0 0 0 12 0',
+      AlarmClock:'M2 4l2-2m8 0 2 2 M13.5 9a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0 M8 6v3l2 1',
+      Transfer:'M1.5 5h12L10 1.8M14.5 11h-12l3.5 3.2',
+      Bolt:'M9.2 1 2.5 9H7l-.6 6L13.5 7H9z',
       Settings: 'M6 2l.5-1h3l.5 1 1 1 2-.2 1.5 2.6-1.2 1.5v2.2l1.2 1.5-1.5 2.6-2-.2-1 1-.5 1h-3L6 14l-1-1-2 .2-1.5-2.6 1.2-1.5V6.9L1.5 5.4 3 2.8l2 .2z M10.5 8a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0',
       Check: 'M2.5 8l3.5 3.5L13.5 4', Close: 'M3.5 3.5l9 9m0-9-9 9',
       ChevronLeft: 'M10 3L5 8l5 5', ChevronRight: 'M6 3l5 5-5 5', ChevronDown: 'M3 6l5 5 5-5',
@@ -208,7 +216,7 @@ window.__ModuleLoader__.load({
       'an.gearTitle': '状态栏快捷开关',
       'an.gearHint': '按需勾选，保持底部简洁不拥挤；完整模板与多供应商设置见「设置 → 插件」。',
       'item.speed': '生成速度 (tok/s)',
-      'item.ttft': '出字前等待 (TTFT)',
+      'item.ttft': '首字延迟 (TTFT)',
       'item.session': '本会话入/出 Token',
       'item.cache': '缓存命中率',
       'item.counts': '轮数与步数',
@@ -498,7 +506,7 @@ window.__ModuleLoader__.load({
       'an.gearTitle': 'Quick dock settings',
       'an.gearHint': 'Toggle items to keep the dock uncluttered. Full template & providers live in Settings → Plugins.',
       'item.speed': 'Generation speed (tok/s)',
-      'item.ttft': 'First-output wait (TTFT)',
+      'item.ttft': 'Time to first token (TTFT)',
       'item.session': 'Session in/out tokens',
       'item.cache': 'Cache hit rate',
       'item.counts': 'Turns & steps',
@@ -3648,7 +3656,7 @@ window.__ModuleLoader__.load({
                   checked: Boolean(items[k]),
                   onChange: (e) => toggleItem(k, e.currentTarget.checked),
                 }),
-                h('span', null, t(`item.${k}`)),
+                quotaIcon(metricIcons[k]), h('span', null, t(`item.${k}`)),
               ),
             ),
             h('div', { className: 'dqs-gear-sep' }),
@@ -3875,90 +3883,48 @@ window.__ModuleLoader__.load({
           );
         }
       } else if (showStats) {
-        // 1. Speed + TTFT compact pill (supports Latest single-step vs Session average; tooltip shows both!)
-        const showSpd = items.speed && liveTps != null;
-        const showTtft = items.ttft && ttftAvgMs != null;
-        if (showSpd || showTtft) {
-          const tier = showSpd ? tierForTps(liveTps) : 'neutral';
-          const tipParts = [];
-          if (liveEstimate != null) {
-            tipParts.push(`${t('speed.live')} ≈${formatTps(liveEstimate)} tok/s`);
-          } else if (liveSpeed && liveSpeed.live) {
-            tipParts.push(liveSpeed.stalled
-              ? t('speed.stalled')
-              : (liveSpeed.phase === 'thinking' ? t('speed.thinking') : (liveSpeed.phase === 'tool' ? t('speed.tool') : t('speed.waiting'))));
-          }
-          if (latestStepTps != null) tipParts.push(`${t('speed.latest')} ${formatTps(latestStepTps)} tok/s`);
-          if (sessionAvgTps != null) tipParts.push(`${t('speed.average')} ${formatTps(sessionAvgTps)} tok/s`);
-          if (showTtft) tipParts.push(`${t('dock.ttftPrefix')} ${formatDuration(ttftAvgMs)}`);
-          pillNodes.push(
-            h('button', {
-              key: 'speed',
-              type: 'button',
-              className: 'dqs-dock-btn',
-              title: `${tipParts.join(' · ')} — ${t('dock.speedTip')}`,
-              'aria-expanded': activeModal?.kind === 'analytics' && activeModal.view === 'speed' ? 'true' : 'false',
-              onClick: (e) => toggleAnalytics('speed', 'recent', 'recent', e),
-            },
-              showSpd ? h('span', { className: `dqs-tier-${tier} dqs-strong${liveEstimate != null ? ' dqs-live' : ''}` }, quotaIcon('Gauge'), `${liveEstimate != null ? '≈' : ''}${formatTpsInt(liveTps)}t/s`) : null,
-              showSpd && showTtft ? h('span', { className: 'dqs-dock-dot', 'aria-hidden': 'true' }, '·') : null,
-              showTtft ? h('span', { className: 'dqs-muted' }, `${t('dock.ttftPrefix')}${formatCompactDuration(ttftAvgMs)}`) : null,
-            ),
-          );
+        // One target per toggle; missing readings do not suppress their neighbours.
+        const addMetric = (key, value, detail, view, className = '') => {
+          if (!items[key]) return;
+          const label = `${t(`item.${key}`)} · ${detail}`;
+          const Tooltip = quotaPrimitives?.Tooltip;
+          const button = h('button', {
+            key, type: 'button', className: 'dqs-dock-btn', 'data-dqs-metric': key,
+            'aria-label': label, title: Tooltip ? undefined : label,
+            'aria-expanded': activeModal?.kind === 'analytics' && activeModal.anchor?.dataset?.dqsMetric === key,
+            onClick: e => view === 'speed'
+              ? toggleAnalytics(view, 'recent', 'recent', e)
+              : toggleAnalytics(view, 'session', 'all', e),
+          }, quotaIcon(metricIcons[key], 14), h('span', { className }, value));
+          pillNodes.push(Tooltip ? h(Tooltip, { key, label, side: 'top', delayMs: 350, portal: true }, button) : button);
+        };
+        if (sessTurns || sessSteps) {
+          const text = zhFlag ? `${sessTurns}轮 ${sessSteps}步` : `${sessTurns} turns ${sessSteps} steps`;
+          addMetric('counts', text, text, 'tools');
         }
-
-        // 2. Session Input/Output Tokens + Cache hit compact pill (preserves dsh-statusbar-config input/output/cache)
-        const showSessTok = items.session && (sessTokens > 0 || sessSteps > 0);
-        const showCache = items.cache && cachePct != null;
-        if (showSessTok || showCache) {
-          const inCompact = formatTokens(billedIn, false);
-          const outCompact = formatTokens(outTok, false);
-          const tipParts = [];
-          if (showSessTok) tipParts.push(zhFlag ? `输入 ${inCompact} · 输出 ${outCompact}` : `In ${inCompact} · Out ${outCompact}`);
-          if (showCache) tipParts.push(`${t('dock.cachePrefix')} ${cachePct}%`);
-          pillNodes.push(
-            h('button', {
-              key: 'session',
-              type: 'button',
-              className: 'dqs-dock-btn',
-              title: `${tipParts.join(' · ')} — ${t('dock.sessionTip')}`,
-              'aria-expanded': activeModal?.kind === 'analytics' && activeModal.view === 'tokens' && activeModal.scope === 'session' ? 'true' : 'false',
-              onClick: (e) => toggleAnalytics('tokens', 'session', 'all', e),
-            },
-              h('span', { className: 'dqs-dock-icon', 'aria-hidden': 'true' }, quotaIcon('Chat')),
-              showSessTok ? h('span', { className: 'dqs-strong' }, `${inCompact}/${outCompact}`) : null,
-              showSessTok && showCache ? h('span', { className: 'dqs-dock-dot', 'aria-hidden': 'true' }, '·') : null,
-              showCache ? h('span', { className: 'dqs-muted' }, zhFlag ? `缓${cachePct}%` : `${cachePct}%`) : null,
-            ),
-          );
+        if (liveTps != null) {
+          const detail = [];
+          if (liveEstimate != null) detail.push(`${t('speed.live')} ≈${formatTps(liveEstimate)} tok/s`);
+          else if (liveSpeed?.live) detail.push(t(liveSpeed.stalled ? 'speed.stalled'
+            : liveSpeed.phase === 'thinking' ? 'speed.thinking' : liveSpeed.phase === 'tool' ? 'speed.tool' : 'speed.waiting'));
+          if (latestStepTps != null) detail.push(`${t('speed.latest')} ${formatTps(latestStepTps)} tok/s`);
+          if (sessionAvgTps != null) detail.push(`${t('speed.average')} ${formatTps(sessionAvgTps)} tok/s`);
+          addMetric('speed', `${liveEstimate != null ? '≈' : ''}${formatTpsInt(liveTps)} tok/s`,
+            detail.join(' · '), 'speed', `dqs-tier-${tierForTps(liveTps)}${liveEstimate != null ? ' dqs-live' : ''}`);
         }
-
-        // 3. Turns/Steps + LLM/Tool duration compact pill (preserves dsh-statusbar-config turns/steps/llm/tool)
-        const showCounts = items.counts && (sessTurns > 0 || sessSteps > 0);
-        const showDur = items.durations && (llmMs > 0 || toolMs > 0);
-        if (showCounts || showDur) {
-          const countText = zhFlag ? `${sessTurns}轮${sessSteps}步` : `${sessTurns}t/${sessSteps}s`;
-          const durText = llmMs > 0 && toolMs > 0
-            ? `${formatCompactDuration(llmMs)}/${formatCompactDuration(toolMs)}`
-            : (llmMs > 0 ? formatCompactDuration(llmMs) : formatCompactDuration(toolMs));
-          const tipParts = [];
-          if (showCounts) tipParts.push(zhFlag ? `${sessTurns} 轮 · ${sessSteps} 步` : `${sessTurns} turns · ${sessSteps} steps`);
-          if (llmMs > 0) tipParts.push(`LLM ${formatDuration(llmMs)}`);
-          if (toolMs > 0) tipParts.push(zhFlag ? `工具调用 ${formatDuration(toolMs)}` : `Tools ${formatDuration(toolMs)}`);
-          pillNodes.push(
-            h('button', {
-              key: 'activity',
-              type: 'button',
-              className: 'dqs-dock-btn',
-              title: `${tipParts.join(' | ')} — ${t('dock.activityTip')}`,
-              onClick: (e) => toggleAnalytics('tools', 'session', 'all', e),
-            },
-              h('span', { className: 'dqs-dock-icon', 'aria-hidden': 'true' }, quotaIcon('Clock')),
-              showCounts ? h('span', null, countText) : null,
-              showCounts && showDur ? h('span', { className: 'dqs-dock-dot', 'aria-hidden': 'true' }, '·') : null,
-              showDur ? h('span', { className: 'dqs-muted' }, durText) : null,
-            ),
-          );
+        if (ttftAvgMs != null) {
+          const value = formatDuration(ttftAvgMs);
+          addMetric('ttft', value, (zhFlag ? '平均 ' : 'Average ') + value, 'speed');
+        }
+        if (sessTokens || sessSteps) {
+          addMetric('session', `${formatTokens(billedIn)}/${formatTokens(outTok)} tok`,
+            zhFlag ? `输入 ${billedIn}，输出 ${outTok}` : `In ${billedIn}, out ${outTok}`, 'tokens');
+        }
+        if (cachePct != null) addMetric('cache', `${cachePct}%`, `${cachePct}%`, 'tokens');
+        if (llmMs > 0 || toolMs > 0) {
+          const llm = formatCompactDuration(llmMs) || '—';
+          const tool = formatCompactDuration(toolMs) || '—';
+          addMetric('durations', `${llm}/${tool}`, zhFlag ? `模型 ${llm}，工具 ${tool}` : `LLM ${llm}, tools ${tool}`, 'tools');
         }
 
         // 4. Today total tokens (ZCode style)
@@ -4021,12 +3987,7 @@ window.__ModuleLoader__.load({
           showDockChip
             ? h(QuotaChip, { store, modelDirectories, sessionId, useProjection, t: tProp, placement: 'dock' })
             : null,
-          pillNodes.map((node, i) =>
-            h(Fragment, { key: node.key || i },
-              i > 0 ? h('span', { className: 'dqs-dock-sep', 'aria-hidden': 'true' }, '|') : null,
-              node,
-            ),
-          ),
+          pillNodes,
           showStats
             ? h('button', {
                 type: 'button',
@@ -4961,7 +4922,7 @@ window.__ModuleLoader__.load({
                                 disabled: busy,
                                 onChange: (e) => { void savePatch({ dockItems: { ...dockItems, [k]: e.currentTarget.checked } }); },
                               }),
-                              h('span', null, t(`item.${k}`)),
+                              quotaIcon(metricIcons[k]), h('span', null, t(`item.${k}`)),
                             ),
                           ),
                         ),
@@ -6095,7 +6056,11 @@ window.__ModuleLoader__.load({
 .dqs-live{animation:dqs-live-pulse 1.2s ease-in-out infinite}
 @keyframes dqs-live-pulse{0%,100%{opacity:1}50%{opacity:.6}}
 @media (prefers-reduced-motion: reduce){.dqs-live{animation:none}}
-.dqs-dock-sep{color:var(--dsw-alias-separator-primary);margin:0 1px;user-select:none;opacity:.65}
+/* Only collapse the dock for the composer whose voice controls are expanded. */
+[data-composer-card]:has([data-voice-activity]:not([data-voice-activity="idle"])) ~ [data-composer-dock] .dqs-dock-wrap{display:none}
+.dqs-dock-wrap .dqs-dock-btn{gap:4px;padding-inline:4px}
+.dqs-dock-wrap .dqs-chip-dock{padding-inline:4px;font-size:inherit}
+.dqs-dock-wrap{column-gap:4px;font-size:calc(var(--dsh-content-font-size-secondary,13px) - 1px);line-height:calc(20px + var(--dsh-content-font-delta-secondary,0px))}
 .dqs-dock-gear{padding:1px 4px;font-size:12px}
 
 /* Interactive Analytics Dashboard Popover */
