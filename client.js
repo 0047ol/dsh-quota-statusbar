@@ -3964,7 +3964,9 @@ window.__ModuleLoader__.load({
     /* =========================================================================
      * 5b. Per-Turn Answer Footer Rate & Cost Line (conversation.chat.turnTail)
      * ======================================================================= */
-    function TurnRateFooter({ store, turn, sessionId, useChat = noopHook, useProjection = noopHook, useSessions = noopHook, t: tProp }) {
+    function TurnRateFooter({ store, turn: location, sessionId, useChat = noopHook, useProjection = noopHook, useSessions = noopHook, t: tProp }) {
+      // DSH passes a TurnLocation; both the summary and settled nodes use its numeric turn.
+      const turn = typeof location === 'object' ? location?.turn : location;
       const state = React.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
       const t = React.useMemo(() => createFallbackT(tProp), [tProp]);
       const zhFlag = isZhLocale(t);

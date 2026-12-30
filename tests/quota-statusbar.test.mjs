@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { runInNewContext } from 'node:vm';
 import { SettingsStore, normalizeSettings } from '../src/host/settings.js';
 import { normalizeBigModelQuota, normalizeBigModelSubscription } from '../src/host/adapters/zcode-bigmodel.js';
 import { QuotaRegistryService, HOVER_THROTTLE_MS } from '../src/host/adapters/registry.js';
@@ -14,6 +15,41 @@ import { apply as applyHost } from '../index.js';
 async function makeTempDir(prefix) {
   return fs.mkdtemp(path.join(os.tmpdir(), prefix));
 }
+
+test('turn footer accepts TurnLocation and legacy numeric turns for host and live readings', async () => {
+  const source = await fs.readFile(new URL('../client.js', import.meta.url), 'utf8');
+  let client;
+  const window = { __ModuleLoader__: { load: (entry) => { client = entry; } } };
+  runInNewContext(source, { window, document: { documentElement: { lang: 'en' } } });
+  const react = {
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    useSyncExternalStore: (_, read) => read(),
+    useMemo: (read) => read(),
+  };
+  const plugin = client.factory((id) => id === 'react' ? react : {});
+  let Footer;
+  plugin.apply({
+    effect() {},
+    slots: {
+      inject(name, setup) { if (name === 'conversation.chat.turnTail') setup(); },
+      register(_, component) { Footer = component; },
+    },
+  });
+  const sessionTurns = { 7: { model: 'example', segments: 1, avgTps: 42 } };
+  const store = { getSnapshot: () => ({
+    settings: { enabled: true, turnRateLineEnabled: true },
+    dockSummaryByKey: { 's|': { sessionTurns } },
+  }) };
+  const render = turn => Footer({ store, sessionId: 's', turn,
+    useChat: select => select({ legacy: { nodes: [{ kind: 'assistant', turn: 8 }] } }),
+  });
+  for (const id of [7, 8]) {
+    const result = render({ turn: id, status: 'closed' });
+    assert.equal(result?.props['data-dsh-turn-rate'], String(id));
+    assert.deepEqual(result, render(id));
+  }
+  assert.equal(render({ turn: 9 }), null);
+});
 
 test('normalizeSettings sanitizes bounds, enforces QUOTA_ custom refs, and strips secret-looking extra keys', () => {
   const s = normalizeSettings({
