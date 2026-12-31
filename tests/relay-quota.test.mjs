@@ -387,11 +387,13 @@ test('Sub2API quota_limited: rate-limit windows keep their reset times and facts
     daily_usage: [{ date: '2026-12-20', requests: 10, tokens: 900, cost: 1 }],
   });
   assert.deepEqual(snap.windows.map((w) => [w.id, w.shortLabel, w.shortLabelEn, w.usedPercent, w.used, w.total, w.resetsAt]), [
+    ['keyQuota', '密钥', 'Key', 30, 30, 100, null],
     ['fiveHour', '5时', '5h', 25, 5, 20, Date.parse('2026-12-21T13:00:00Z')],
     ['daily', '今日', '1d', 20, 10, 50, Date.parse('2026-12-22T00:00:00Z')],
     ['weekly', '7天', '7d', 25, 50, 200, Date.parse('2026-12-27T00:00:00Z')],
   ]);
-  assert.deepEqual(snap.balance, { amount: 70, currency: 'USD', parts: [{ label: '总额', labelEn: 'Limit', amount: 100 }] });
+  // quota.remaining is key-quota headroom, not an account wallet; without an explicit balance there is none.
+  assert.equal(snap.balance, null);
   // `actual_cost` wins over `cost`; rpm / tpm are not worth a line.
   assert.deepEqual(snap.facts, [
     { label: 'Key 总额度', labelEn: 'Key quota', value: '$30 / $100', sub: '剩余 $70', subEn: '$70 left' },
@@ -424,7 +426,7 @@ test('Sub2API unrestricted subscription: the plan name and the period limits bec
       total: { requests: 90, input_tokens: 9000, output_tokens: 4000, cache_creation_tokens: 0, cache_read_tokens: 1000, total_tokens: 14000, cost: 9, actual_cost: 8 },
     },
   });
-  assert.deepEqual([snap.plan.productName, snap.plan.level], ['Relay · Pro Plan', 'unrestricted']);
+  assert.deepEqual([snap.plan.productName, snap.plan.level], ['Relay · Pro Plan', 'unlimited']);
   assert.deepEqual(snap.windows.map((w) => [w.id, w.usedPercent, w.remainingPercent]), [['plan', 0, 100]]);
   assert.deepEqual(snap.facts, [
     { label: '订阅剩余额度', labelEn: 'Subscription remaining', value: '$38' },
@@ -453,7 +455,7 @@ test('Sub2API: a quota-limited key without rate limits still gets its facts', as
     days_until_expiry: -20,
     usage: { today: { requests: 2, cost: 1.5, actual_cost: 0 } },
   });
-  assert.deepEqual([snap.kind, snap.balance.amount], ['balance', 0]);
+  assert.deepEqual([snap.kind, snap.balance, snap.windows[0].id, snap.windows[0].usedPercent], ['plan', null, 'keyQuota', 100]);
   assert.deepEqual(snap.facts, [
     { label: 'Key 总额度', labelEn: 'Key quota', value: '$50 / $50', sub: '剩余 $0', subEn: '$0 left' },
     { label: '到期时间', labelEn: 'Expires', value: '2026-12-01', sub: '已过期', subEn: 'expired' },
@@ -476,12 +478,12 @@ test('Sub2API: older or thinner payloads keep working and add no facts', async (
     quota: { limit: 100, used: 30, remaining: 70, unit: 'USD' },
     rate_limits: [{ window: '5h', limit: 20, used: 5, remaining: 15, unit: 'USD', reset_at: '2026-12-12T23:00:00Z' }],
   });
-  assert.deepEqual([quotaOnly.windows[0].usedPercent, quotaOnly.balance.amount], [25, 70]);
+  assert.deepEqual([quotaOnly.windows.map((w) => w.id), quotaOnly.windows.map((w) => w.usedPercent), quotaOnly.balance], [['keyQuota', 'fiveHour'], [30, 25], null]);
   assert.deepEqual(quotaOnly.facts, [{ label: 'Key 总额度', labelEn: 'Key quota', value: '$30 / $100', sub: '剩余 $70', subEn: '$70 left' }]);
 
   // Balance mode is untouched.
   const balance = await runSub2({ isValid: true, mode: 'balance', unit: 'USD', remaining: 42.5 });
-  assert.deepEqual([balance.kind, balance.balance.amount, balance.windows.length, balance.facts], ['balance', 42.5, 0, []]);
+  assert.deepEqual([balance.kind, balance.balance.amount, balance.balance.note, balance.windows.length, balance.facts], ['balance', 42.5, 'account-wallet', 0, [{ label: '钱包余额', labelEn: 'Wallet balance', value: '$42.5' }]]);
 
   // No plan name: the headline stays as it was.
   const unnamed = await runSub2({ isValid: true, mode: 'unrestricted', unit: 'USD' });

@@ -471,7 +471,7 @@ export class QuotaRegistryService {
    * Fetch (or serve cached) QuotaSnapshot for the requested (provider, model, adapterId).
    * @param {{ provider?: string, model?: string, adapterId?: string, reason?: 'poll' | 'hover' | 'manual', signal?: AbortSignal }} opts
    */
-  async getQuota({ provider = '', model = '', adapterId = '', reason = 'poll', signal } = {}) {
+  async getQuota({ provider = '', model = '', adapterId = '', reason = 'poll', signal, passive = false } = {}) {
     const defaultSel = this.getDefaultModel ? this.getDefaultModel() : null;
     // CRITICAL: When an explicit adapterId is requested (e.g. Settings "Test" or manual popover peek)
     // without an explicit provider, NEVER inherit defaultSel.provider (e.g. zai-coding-cn), or the tested
@@ -553,8 +553,9 @@ export class QuotaRegistryService {
       }
     }
 
-    // Deduplicate concurrent fetches for the same key (unless manual bypasses stale inflight? reuse inflight!)
-    if (this.inflight.has(cacheKey)) {
+    // A passive (read-only) explicit-source read never joins or publishes the shared inflight
+    // entry: a shared fetch may auto-redeem, write cache or reports on behalf of an active reader.
+    if (!passive && this.inflight.has(cacheKey)) {
       const snap = await this.inflight.get(cacheKey);
       return {
         snapshot: { ...present(snap), activeProvider: effProvider, activeModel: effModel },
@@ -570,11 +571,12 @@ export class QuotaRegistryService {
       matchCtx: { providerId: canonicalDshProviderId(effProvider), rawProviderId: effProvider, modelId: effModel },
       force: isManual,
       isHover,
+      passive,
       // Detach shared inflight fetch from a single caller's AbortSignal so one aborted tool call
       // cannot poison or cancel a concurrent UI poll sharing the same cacheKey.
       signal: undefined,
     });
-    this.inflight.set(cacheKey, task);
+    if (!passive) this.inflight.set(cacheKey, task);
     try {
       const snap = await task;
       return {
@@ -637,7 +639,7 @@ export class QuotaRegistryService {
     return facts.length === (snapshot.facts || []).length ? snapshot : { ...snapshot, facts };
   }
 
-  async _executeFetch(adapter, { cacheKey, matchCtx, force, isHover, signal, skipAutoRedeem = false }) {
+  async _executeFetch(adapter, { cacheKey, matchCtx, force, isHover, signal, skipAutoRedeem = false, passive = false }) {
     const runtime = this.makeRuntime();
     const now = this.now();
     const ttlMs = (runtime.settings.refreshIntervalSec || 300) * 1000;
@@ -677,39 +679,42 @@ export class QuotaRegistryService {
         source: 'none',
         fetchedAt: now,
       });
-      this.cache.set(cacheKey, {
-        snapshot: snap,
-        fetchedAt: now,
-        expiresAt: now + 60_000,
-        lastHoverAt: isHover ? now : (prev?.lastHoverAt || 0),
-        errorCount: 0,
-        fingerprint: '',
-      });
+      if (!passive) {
+        this.cache.set(cacheKey, {
+          snapshot: snap,
+          fetchedAt: now,
+          expiresAt: now + 60_000,
+          lastHoverAt: isHover ? now : (prev?.lastHoverAt || 0),
+          errorCount: 0,
+          fingerprint: '',
+        });
+      }
       return snap;
     }
 
     try {
-      const snap = await this.withBillingFacts(
-        await quotaTraceStorage.run(trace, () => adapter.fetch(runtime, source, { signal, matchCtx })),
-        { runtime, adapter, matchCtx, signal },
-      );
+      const raw = await quotaTraceStorage.run(trace, () => adapter.fetch(runtime, source, { signal, matchCtx }));
+      // Passive reads skip billing add-ons and every side effect (cache, issue report, auto-redeem).
+      const snap = passive ? raw : await this.withBillingFacts(raw, { runtime, adapter, matchCtx, signal });
       // Adapters may return an error snapshot instead of throwing.
-      this.attachIssueReport(snap, { adapter, matchCtx, source, trace, reason, settings: runtime.settings });
+      if (!passive) this.attachIssueReport(snap, { adapter, matchCtx, source, trace, reason, settings: runtime.settings });
       const fetchedAt = snap.fetchedAt || now;
       const isHealthy = snap.status === 'ok' || snap.status === 'telemetry';
       const cacheTtl = isHealthy
         ? ttlMs
         : (ISSUE_REPORT_STATUSES.has(snap.status) ? ERROR_BACKOFF_MS[0] : Math.min(ttlMs, 60_000));
-      this.cache.set(cacheKey, {
-        snapshot: snap,
-        fetchedAt,
-        expiresAt: fetchedAt + cacheTtl,
-        lastHoverAt: isHover ? now : (prev?.lastHoverAt || 0),
-        errorCount: isHealthy ? 0 : (prev?.errorCount || 0) + 1,
-        fingerprint: source.fingerprint || '',
-      });
+      if (!passive) {
+        this.cache.set(cacheKey, {
+          snapshot: snap,
+          fetchedAt,
+          expiresAt: fetchedAt + cacheTtl,
+          lastHoverAt: isHover ? now : (prev?.lastHoverAt || 0),
+          errorCount: isHealthy ? 0 : (prev?.errorCount || 0) + 1,
+          fingerprint: source.fingerprint || '',
+        });
+      }
 
-      if (!skipAutoRedeem && snap.status === 'ok' && !snap.stale) {
+      if (!passive && !skipAutoRedeem && snap.status === 'ok' && !snap.stale) {
         const refreshed = await this._maybeAutoRedeem({ adapter, cacheKey, matchCtx, source, snap, runtime, signal });
         if (refreshed) return refreshed;
       }
@@ -757,18 +762,20 @@ export class QuotaRegistryService {
           });
 
       // A stale-but-OK snapshot (transient network blip on top of a good reading) is not an error to report.
-      if (snap && ISSUE_REPORT_STATUSES.has(snap.status)) {
+      if (!passive && snap && ISSUE_REPORT_STATUSES.has(snap.status)) {
         this.attachIssueReport(snap, { adapter, matchCtx, source, trace, reason, settings: runtime.settings, err });
       }
 
-      this.cache.set(cacheKey, {
-        snapshot: snap,
-        fetchedAt: prevOk ? prev.fetchedAt : now,
-        expiresAt: now + backoff,
-        lastHoverAt: isHover ? now : (prev?.lastHoverAt || 0),
-        errorCount: errCount,
-        fingerprint: source.fingerprint || '',
-      });
+      if (!passive) {
+        this.cache.set(cacheKey, {
+          snapshot: snap,
+          fetchedAt: prevOk ? prev.fetchedAt : now,
+          expiresAt: now + backoff,
+          lastHoverAt: isHover ? now : (prev?.lastHoverAt || 0),
+          errorCount: errCount,
+          fingerprint: source.fingerprint || '',
+        });
+      }
       return snap;
     }
   }

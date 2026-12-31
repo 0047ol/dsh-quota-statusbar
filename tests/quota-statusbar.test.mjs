@@ -867,9 +867,13 @@ test('Custom relay protocols support NewAPI, OpenAI legacy billing fallback, Sub
     // 3. Sub2API /v1/usage
     const sub2 = await reg.getQuota({ provider: 'my-sub2api', model: 'claude-sonnet', reason: 'manual' });
     assert.equal(sub2.snapshot.status, 'ok');
-    assert.equal(sub2.snapshot.windows[0].usedPercent, 25);
-    assert.equal(sub2.snapshot.windows[0].remainingPercent, 75);
-    assert.equal(sub2.snapshot.balance.amount, 70);
+    assert.equal(sub2.snapshot.windows[0].id, 'keyQuota');
+    assert.equal(sub2.snapshot.windows[0].usedPercent, 30);
+    assert.equal(sub2.snapshot.windows[0].remainingPercent, 70);
+    assert.equal(sub2.snapshot.windows[1].usedPercent, 25);
+    assert.equal(sub2.snapshot.windows[1].remainingPercent, 75);
+    // quota.remaining is key-quota headroom, not an account wallet.
+    assert.equal(sub2.snapshot.balance, null);
 
     // 4. CPA /quota/credentials
     const cpa = await reg.getQuota({ provider: 'my-cpa', model: 'claude-sonnet-4', reason: 'manual' });

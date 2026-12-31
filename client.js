@@ -1072,6 +1072,49 @@ window.__ModuleLoader__.load({
       return { turns: turns.size, steps, llmMs, toolMs, ttftMs, ttftSteps, decodeMs, decodeTokens, latestTps, toolCalls, toolErrors };
     }
 
+    // Generic dock view model: "密钥额度" (key quota, incl. unlimited) vs "钱包金额" (account balance),
+    // plus the optional explicit JSON source (directResult). Stores only the view choice.
+    function dockView(s,provider,d){
+      const gateway=String(provider||s?.activeProvider||'');
+      if(!s)return null;
+      const extra=s.directResult;
+      if(extra){
+        const key=JSON.stringify([gateway,s.adapterId,s.activeModel,extra.adapterId]);
+        const mode=d.views?.[key]==='plan'?'plan':'balance';
+        const keyQuota=s.plan?.level==='unlimited'||s.windows?.some(a=>a.labelEn==='Token quota'||a.label==='令牌额度');
+        const selected=mode==='balance'?extra:s;
+        const snapshot={...selected,walletNotice:s.walletNotice,windows:selected.plan?.level==='unlimited'?[]:selected.windows};
+        if(mode==='plan'&&keyQuota){snapshot.kind='plan';snapshot.balance=null}
+        return {key,mode,snapshot,keyQuota:mode==='plan'&&keyQuota,labels:[keyQuota?'密钥额度':'当前来源',extra.kind==='balance'?'钱包金额':'上游额度']};
+      }
+      if(s.status!=='ok')return null;
+      const windows=Array.isArray(s.windows)?s.windows.filter(a=>Number.isFinite(a?.usedPercent)&&Number.isFinite(a?.remainingPercent)):[];
+      const token=s.plan?.level==='unlimited'||windows.some(a=>a.labelEn==='Token quota'||a.label==='令牌额度');
+      const wallet=Number.isFinite(s.balance?.amount);
+      if(token&&s.balance?.note!=='account-wallet')return {single:true,keyQuota:true,mode:'plan',snapshot:{...s,kind:'plan',windows:s.plan?.level==='unlimited'?[]:windows,balance:null}};
+      const unlimited=s.plan?.level==='unlimited';
+      if(!windows.length&&!unlimited)return null;
+      if(!wallet)return null;
+      const key=JSON.stringify([gateway,s.adapterId||'']);
+      const relay=!unlimited&&windows.some(a=>['Token quota','Relay quota'].includes(a.labelEn)||['令牌额度','中转额度'].includes(a.label));
+      const allowance=s.balance?.note!=='account-wallet'&&(relay||s.plan?.version==='Sub2API'||s.balance.parts?.some(p=>p.labelEn==='Extra limit'));
+      const keyQuota=unlimited||windows.some(a=>a.labelEn==='Token quota'||a.label==='令牌额度'||a.labelEn==='Key limit'||a.label==='密钥额度');
+      const chosen=d.views?.[key];
+      const mode=chosen==='plan'||chosen==='balance'?chosen:(s.kind==='balance'||s.balance?.note==='account-wallet'?'balance':'plan');
+      const snapshot=mode==='plan'?{...s,kind:'plan',windows:unlimited?[]:windows,balance:null}:
+        {...s,kind:'balance',windows:[],allowance,balance:s.balance};
+      return {key,mode,snapshot,allowance,relay,keyQuota};
+    }
+    function DockViewSwitch({source,provider,zh,fields=false}){
+      const d=useWalletDisplay(),v=dockView(source,provider,d);
+      if(v?.single)return fields?h('div',{className:'dqs-hint'},'当前显示密钥额度。要同时查询上游，请在下方选择接口。'):null;
+      if(!v)return fields?h('div',{className:'dqs-hint'},!source?'等待当前会话的额度数据':source.balance?'当前来源仅提供金额':'当前来源未提供独立钱包余额'):null;
+      return h('div',{'data-dqs-view':'',className:'dqs-seg',role:'group','aria-label':zh?'底栏显示':'Dock display'},
+        ...[['plan',v.keyQuota&&!v.allowance?(zh?'密钥额度':'Key quota'):v.relay?(zh?'额度比例':'Quota %'):(zh?'套餐额度':'Plan quota')],['balance',v.allowance?(zh?'剩余额度':'Available credit'):(zh?'钱包金额':'Wallet balance')]].map(([mode,label])=>
+          h('button',{key:mode,type:'button',className:'dqs-seg-btn','aria-pressed':v.mode===mode,'data-active':String(v.mode===mode),
+            onClick:()=>updateDisplay({views:{...d.views,[v.key]:mode}})},v.labels?.[mode==='plan'?0:1]||label)),
+        d.temporary?h('small',{role:'status'},zh?'仅本页有效':'Not saved'):null);
+    }
     function hasPercentQuota(snap){
       return !!(snap?.status==='ok' && snap.kind!=='balance' && snap.plan?.level!=='unlimited' &&
         Array.isArray(snap.windows) && snap.windows.some(w=>Number.isFinite(w?.usedPercent)&&Number.isFinite(w?.remainingPercent)));
@@ -1696,7 +1739,10 @@ window.__ModuleLoader__.load({
       async fetchQuota(provider, model, adapterId = '', reason = 'poll') {
         const revision = this.dockRevision;
         const key = this.keyFor(provider, model, adapterId);
-        if (this.inflight.has(key) && reason !== 'manual') {
+        const current = this.state.snapshots[key];
+        const binding = !adapterId && this.state.settings.autoFollowModel && directSource(this.state, provider, model);
+        const direct = reason === 'manual' && binding && binding !== current?.adapterId ? binding : '';
+        if (this.inflight.has(key) && (reason !== 'manual' || current?.walletNotice === 'directChecking')) {
           return this.inflight.get(key);
         }
         // Only show visible loading spinner on explicit manual click or initial empty load;
@@ -1706,6 +1752,7 @@ window.__ModuleLoader__.load({
           this.setState((prev) => ({
             ...prev,
             loading: { ...prev.loading, [key]: true },
+            ...(direct && current && { snapshots: { ...prev.snapshots, [key]: { ...current, walletNotice: 'directChecking' } } }),
           }));
         }
 
@@ -1717,8 +1764,14 @@ window.__ModuleLoader__.load({
 
         const seq = (this.reqSeq.get(key) || 0) + 1;
         this.reqSeq.set(key, seq);
-        const task = apiRequest(`/quota?${qs.toString()}`)
-          .then((res) => {
+        const quota = apiRequest(`/quota?${qs.toString()}`);
+        // The manual refresh of a bound JSON source queries the current interface AND the
+        // selected upstream source; a failed secondary query must not discard the primary one.
+        const task = Promise.all([
+          direct ? quota.catch(() => ({ snapshot: current })) : quota,
+          direct ? queryAccount(direct, this.state) : null,
+        ])
+          .then(([res, wallet]) => {
             if (this.reqSeq.get(key) !== seq) {
               return this.state.snapshots[key] || res.snapshot;
             }
@@ -1733,12 +1786,19 @@ window.__ModuleLoader__.load({
               activeProvider: provider,
               activeModel: model,
             };
+            const previous = this.state.snapshots[key];
+            let directResult = binding && previous?.directResult?.adapterId === binding ? previous.directResult : null;
+            let walletNotice = directResult ? previous?.walletNotice : undefined;
+            if (direct && directSource(this.state, provider, model) === direct) {
+              directResult = wallet || (directResult ? { ...directResult, stale: true } : null);
+              walletNotice = wallet ? 'directOk' : 'directFailed';
+            }
             this.setState((prev) => ({
               ...prev,
               settingsLoaded: true,
               settings: res.settings ? this.acceptSettings(res.settings, revision) : prev.settings,
               defaultModel: res.defaultModel || prev.defaultModel,
-              snapshots: { ...prev.snapshots, [key]: nextSnap },
+              snapshots: { ...prev.snapshots, [key]: { ...nextSnap, directResult, walletNotice } },
               loading: { ...prev.loading, [key]: false },
             }));
             return nextSnap;
@@ -1748,7 +1808,9 @@ window.__ModuleLoader__.load({
             this.setState((prev) => ({
               ...prev,
               loading: { ...prev.loading, [key]: false },
-              snapshots: prev.snapshots[key]
+              snapshots: direct
+                ? { ...prev.snapshots, [key]: { ...current, walletNotice: 'directFailed' } }
+                : prev.snapshots[key]
                 ? prev.snapshots
                 : {
                     ...prev.snapshots,
@@ -2100,6 +2162,8 @@ window.__ModuleLoader__.load({
       panelRef,
       pinned,
       snapshot,
+      rawSnapshot,
+      provider,
       loading,
       modelInfo,
       effectiveAdapterId,
@@ -2194,7 +2258,7 @@ window.__ModuleLoader__.load({
       const isBalance = snapshot?.kind === 'balance' && Boolean(snapshot?.balance);
       const isTelemetry = snapshot?.status === 'telemetry' && Boolean(snapshot?.telemetry);
       const pl = snapshot?.plan;
-      const headParts = [isTelemetry ? t('pop.telemetryTitle') : (isBalance ? t('pop.balanceTitle') : t('pop.planTitle'))];
+      const headParts = [isTelemetry ? t('pop.telemetryTitle') : (isBalance ? t('pop.balanceTitle') : (snapshot?.plan?.level==='unlimited'||snapshot?.windows?.some(a=>a.labelEn==='Token quota'||a.label==='令牌额度'))?(zhFlag?'密钥额度':'Key quota'):t('pop.planTitle'))];
       if (pl && (pl.productName || pl.version)) {
         if (pl.productName) {
           const product=String(pl.productName);
@@ -2344,9 +2408,12 @@ window.__ModuleLoader__.load({
               )
             : null,
 
+          rawSnapshot&&h(DockViewSwitch,{source:rawSnapshot,provider:provider||modelInfo?.provider,zh:zhFlag}),
+          rawSnapshot?.walletNotice?.startsWith('direct')&&!loading&&h('div',{role:'status',className:'dqs-pop-note','data-wallet-result':''},directNoticeText(rawSnapshot.walletNotice,zhFlag)),
+
           snapshot?.status === 'ok' && Array.isArray(snapshot.windows) && snapshot.windows.length > 0
             ? h('div', { className: 'dqs-pop-grid' },
-                snapshot.windows.map((w) => {
+                snapshot.windows.map((w, windowIndex) => {
                   const label = zhFlag ? w.label : (w.labelEn || w.label);
                   const tier = tierForUsedPercent(w.usedPercent);
                   const cd = formatResetCountdown(w.resetsAt, nowMs, zhFlag, Boolean(w.expires));
@@ -2358,10 +2425,11 @@ window.__ModuleLoader__.load({
                   const secondaryText = mode === 'remaining'
                     ? `${t('pop.used')} ${w.usedPercent}%`
                     : `${t('pop.remainShort')} ${w.remainingPercent}%`;
+                  const unitCount=n=>['USD','CNY','RMB','EUR'].includes(w.unit)?formatCurrencyAmount(n,w.unit):formatCount(n);
                   const countDetail = w.used != null && w.total != null
                     ? (mode === 'remaining' && w.remaining != null
-                        ? `${formatCount(w.remaining)} / ${formatCount(w.total)}`
-                        : `${formatCount(w.used)} / ${formatCount(w.total)}`)
+                        ? `${unitCount(w.remaining)} / ${unitCount(w.total)}`
+                        : `${unitCount(w.used)} / ${unitCount(w.total)}`)
                     : '';
 
                   return h(Fragment, { key: w.id },
@@ -2375,7 +2443,9 @@ window.__ModuleLoader__.load({
                     },
                       h('div', { className: 'dqs-pop-val-line' },
                         h('span', { className: `dqs-tier-${tier} dqs-strong` }, primaryText),
-                        h('span', { className: 'dqs-muted' }, ` (${secondaryText})`),
+                        mode==='both'&&h('span', { className: 'dqs-muted' }, ` (${secondaryText})`),
+                        windowIndex===0&&hasPercentQuota(snapshot)&&h('div',{className:'dqs-seg dqs-inline-mode',role:'group','aria-label':t('sec.displayMode'),onClick:e=>e.stopPropagation()},
+                          ...[['used','pop.modeUsed'],['remaining','pop.modeRemaining'],['both','pop.modeBoth']].map(([val,label])=>h('button',{key:val,type:'button',className:'dqs-seg-btn','aria-pressed':mode===val,'data-active':String(mode===val),onClick:()=>{if(mode!==val)void store.updateSettings({quotaDisplayMode:val})}},t(label)))),
                         cd
                           ? h('span', { className: 'dqs-reset-wrap' },
                               ' · ',
@@ -2626,22 +2696,6 @@ window.__ModuleLoader__.load({
           ),
 
           h('div', { className: 'dqs-pop-controls' },
-            hasPercentQuota(snapshot)&&h('div', { className: 'dqs-seg', role: 'group', 'aria-label': t('sec.displayMode') },
-              [
-                ['used', t('pop.modeUsed')],
-                ['remaining', t('pop.modeRemaining')],
-                ['both', t('pop.modeBoth')],
-              ].map(([val, label]) =>
-                h('button', {
-                  key: val,
-                  type: 'button',
-                  className: 'dqs-seg-btn',
-                  'aria-pressed': mode === val ? 'true' : 'false',
-                  'data-active': mode === val ? 'true' : 'false',
-                  onClick: () => { void store.updateSettings({ quotaDisplayMode: val }); },
-                }, label),
-              ),
-            ),
             h('div',{className:'dqs-source-row'},
             h(MenuField, {
               className: 'dqs-pop-select',
@@ -2705,7 +2759,9 @@ window.__ModuleLoader__.load({
 
       const effectiveAdapterId = state.manualPeekAdapterId || (!settings.autoFollowModel ? settings.pinnedAdapterId : '');
       const key = store.keyFor(modelInfo.provider, modelInfo.model, effectiveAdapterId);
-      const snapshot = state.snapshots[key] || null;
+      const rawSnapshot = state.snapshots[key] || null;
+      const view = React.useMemo(() => dockView(rawSnapshot, modelInfo.provider, display), [rawSnapshot, modelInfo.provider, display]);
+      const snapshot = view?.snapshot ?? rawSnapshot;
       const loading = Boolean(state.loading[key]);
 
       React.useEffect(() => {
@@ -2809,7 +2865,7 @@ window.__ModuleLoader__.load({
           })}`
         : '';
 
-      const linked = placement==='dock' ? balanceWallet(snapshot) : null;
+      const linked = balanceWallet(snapshot);
       if (linked) {
         if(placement==='dock'&&!display.visible)return null;
         ariaSummary = walletCaption(display,linked,modelInfo.model);
@@ -2887,6 +2943,11 @@ window.__ModuleLoader__.load({
         bodyNode = h('span', { className: 'dqs-chip-muted' }, ariaSummary);
       }
 
+      if(view?.keyQuota && view.mode==='plan'){
+        ariaSummary = keyCaption(display, rawSnapshot, modelInfo.model, zhFlag);
+        bodyNode = h('span', { className: 'dqs-chip-muted' }, keyVisual(display, rawSnapshot, modelInfo.model, zhFlag));
+      }
+
       return h(Fragment, null,
         h('button', {
           ref: chipRef,
@@ -2895,7 +2956,7 @@ window.__ModuleLoader__.load({
           'data-loading': loading ? 'true' : 'false',
           'aria-expanded': open ? 'true' : 'false',
           'aria-haspopup': 'dialog',
-          'aria-label': `${t('chip.ariaPrefix')}${ariaSummary}${autoTip}`,
+          'aria-label': `${snapshot?.kind==='balance'?(snapshot?.allowance?(zhFlag?'剩余额度':'Available credit'):t('pop.balanceTitle'))+' · ':view?.keyQuota&&view.mode==='plan'?'':t('chip.ariaPrefix')}${ariaSummary}${autoTip}`,
           title: `${ariaSummary}${chipUnsynced ? ` (${t('chip.unsynced')})` : ''}${autoTip}`,
           onPointerEnter: handleEnter,
           onPointerLeave: handleLeave,
@@ -2914,6 +2975,8 @@ window.__ModuleLoader__.load({
               panelRef,
               pinned,
               snapshot,
+              rawSnapshot,
+              provider: modelInfo.provider,
               loading,
               modelInfo,
               effectiveAdapterId,
@@ -4662,9 +4725,9 @@ window.__ModuleLoader__.load({
     }
 
     const displayKey='dqs.enhanced.caption.v1';
-    const defaultDisplay={visible:true,name:true,amount:true,model:false,time:false};
+    const defaultDisplay={visible:true,name:true,amount:true,percent:true,model:false,time:false};
     function readDisplay(){
-      try {const d=JSON.parse(window.localStorage.getItem(displayKey));return {...defaultDisplay,...d,amount:true}}catch{return defaultDisplay}
+      try {const d=JSON.parse(window.localStorage.getItem(displayKey));return {...defaultDisplay,...d,amount:d?.amount!==false||d?.percent===false,percent:d?.percent!==false}}catch{return defaultDisplay}
     }
     let displayState=readDisplay();
     const displayListeners=new Set();
@@ -4672,7 +4735,8 @@ window.__ModuleLoader__.load({
     function subscribeDisplay(fn){displayListeners.add(fn);return ()=>displayListeners.delete(fn)}
     function useWalletDisplay(){return React.useSyncExternalStore(subscribeDisplay,readState,readState)}
     function updateDisplay(patch){
-      displayState={...displayState,...patch,amount:true,temporary:false};
+      displayState={...displayState,...patch,temporary:false};
+      if(!displayState.amount&&!displayState.percent)displayState.amount=true;
       try{window.localStorage.setItem(displayKey,JSON.stringify(displayState))}catch{displayState.temporary=true}
       for(const fn of displayListeners)fn();
     }
@@ -4722,6 +4786,56 @@ window.__ModuleLoader__.load({
       const text=walletCaption(d,w,model);
       return h(Fragment,null,quotaIcon('Wallet',14),' ',text);
     }
+    // "Key remaining" capsule: amount and remaining % are independent display fields
+    // (胶囊显示: 金额 / 剩余百分比). Popover used/remaining/both never changes this capsule.
+    function keyCaption(d,raw,model,zh,compact=false){
+      const token=raw?.windows?.find(a=>a&&Number.isFinite(a.remainingPercent)&&(a.labelEn==='Token quota'||a.label==='令牌额度'||a.labelEn==='Key limit'||a.label==='密钥额度'));
+      if(raw?.plan?.level==='unlimited'){
+        const formatted=compact?(zh?'不限额':'Unlimited'):(zh?'密钥不限额':'Unlimited key');
+        const name=raw?.shortName||raw?.adapterName||'Key';
+        return [d.name&&name,formatted,d.model&&model].filter(Boolean).join(' · ');
+      }
+      const money=Number.isFinite(token?.remaining)?formatCurrencyAmount(token.remaining, token.unit||'USD'):'';
+      const ratio=Number.isFinite(token?.remainingPercent)?`${Number(token.remainingPercent.toFixed(1))}%`:'';
+      const parts=[(d.amount||!ratio)&&money,(d.percent||!money)&&ratio].filter(Boolean);
+      const body=parts.join(' · ')||'—';
+      const name=raw?.shortName||raw?.adapterName||'Key';
+      const formatted=compact?body:(zh?'密钥剩余 · ':'Key remaining · ')+body;
+      return [d.name&&name,formatted,d.model&&model,(d.time&&raw?.fetchedAt&&new Date(raw.fetchedAt).toLocaleTimeString('zh-CN',{hour12:false}))].filter(Boolean).join(' · ');
+    }
+    function keyVisual(d,raw,model,zh){
+      return h(Fragment,null,quotaIcon('Wallet',14),' ',keyCaption(d,raw,model,zh,true));
+    }
+    // Optional upstream source selection: "默认 · 当前接口" or an enabled custom JSON source
+    // (kind=balance|plan) / the built-in newapi account. The choice is bound per provider+model
+    // and is only honoured on an explicit manual refresh; it never changes the request route.
+    function directOptions(state){
+      const items=(state.settings.customAdapters||[]).filter(c=>c.protocol==='json'&&['balance','plan'].includes(c.kind)&&c.enabled!==false).map(c=>({id:'custom:'+c.id,name:(c.name||c.id)+(c.kind==='plan'?' · 额度':' · 余额'),kind:c.kind}));
+      const account=state.adapters?.find(a=>a.id==='newapi'&&a.enabled&&a.hasCredential);
+      if(account)items.push({id:account.id,name:account.name||'New API',kind:'balance'});
+      return items.filter(a=>!state.settings.disabledAdapters?.includes(a.id));
+    }
+    const accountKey=(provider,model)=>JSON.stringify([provider,model]);
+    function directSource(state,provider,model){
+      if(!provider||!model)return '';
+      const id=displayState.directAccounts?.[accountKey(provider,model)];
+      return directOptions(state).some(a=>a.id===id)?id:'';
+    }
+    async function queryAccount(id,state){
+      const option=directOptions(state).find(a=>a.id===id);if(!option)return null;
+      try{
+        const {snapshot:s}=await apiRequest('/quota?'+new URLSearchParams({adapter:id,reason:'manual',walletMode:'passive',explicitSource:'1'}));
+        if(s?.adapterId!==id||s.status!=='ok'||s.kind!==option.kind||s.stale||s.cached||!Number.isFinite(s.fetchedAt))return null;
+        if(s.kind==='balance'?!Number.isFinite(s.balance?.amount):!s.windows?.some(x=>Number.isFinite(x?.usedPercent)))return null;
+        return s;
+      }catch{return null}
+    }
+    function directNoticeText(notice,zh){
+      if(notice==='directChecking')return zh?'正在查询上游…':'Checking upstream…';
+      if(notice==='directOk')return zh?'上游查询成功':'Upstream query succeeded';
+      if(notice==='directFailed')return zh?'上游查询失败，未获取新数据':'Upstream query failed; keeping previous data';
+      return '';
+    }
     function GearToggle(){
       const d=useWalletDisplay();
       return h('label',{className:'dqs-gear-item'},
@@ -4737,13 +4851,25 @@ window.__ModuleLoader__.load({
     function WalletControls({store}){
       const d=useWalletDisplay();
       const state=React.useSyncExternalStore(store.subscribe,store.getSnapshot,store.getSnapshot);
-      const meta=Array.from(store.activeKeys.values()).find(x=>x.provider&&!x.adapterId)||state.defaultModel||{};
-      const active=balanceWallet(state.snapshots[store.keyFor(meta.provider,meta.model,'')]);
-      const fields=[['name','名称'],['amount','余额（必选）'],['model','模型'],['time','更新时间']];
-      const check=(key,label)=>h('label',{key,className:'dqs-gear-item'},h('input',{type:'checkbox','data-chip-field':key,checked:d[key],disabled:key==='amount'||(key!=='visible'&&!d.visible),onChange:e=>updateDisplay({[key]:e.target.checked})}),label);
+      const meta=store.lastDock?.modelInfo||Array.from(store.activeKeys.values()).find(x=>x.provider&&!x.adapterId)||state.defaultModel||{};
+      const source=state.snapshots[store.lastDock?.quotaKey||store.keyFor(meta.provider,meta.model,'')];
+      const active=balanceWallet(source);
+      const fields=[['name','名称'],['model','模型'],['time','更新时间']];
+      const check=(key,label)=>h('label',{key,className:'dqs-gear-item'},h('input',{type:'checkbox','data-chip-field':key,checked:d[key],disabled:key!=='visible'&&!d.visible,onChange:e=>updateDisplay({[key]:e.target.checked})}),label);
       return h('div',{'data-wallet-controls':'',style:{fontSize:12,display:'grid',gap:8,margin:'6px 0 12px',paddingBottom:10,borderBottom:'1px solid var(--dsw-alias-border-l2)'}},
         h('div',{className:'dqs-wallet-line',style:{justifyContent:'space-between'}},h(WalletToggle),h('button',{type:'button',className:'dqs-mini-btn','data-chip-reset':'',onClick:()=>updateDisplay(defaultDisplay)},'恢复字段')),
+        h('div',{className:'dqs-wallet-line',role:'group','aria-label':'胶囊显示'},h('span',null,'胶囊显示'),
+          ...[['amount','金额','percent'],['percent','剩余百分比','amount']].map(([key,label,other])=>h('label',{key,className:'dqs-gear-item'},h('input',{type:'checkbox','data-chip-field':key,checked:d[key],disabled:d[key]&&!d[other],onChange:e=>updateDisplay({[key]:e.target.checked})}),label))),
+        h('div',{className:'dqs-hint'},'至少保留一项。仅有余额或比例时显示可用值，不受弹窗显示方式影响。'),
+        h(DockViewSwitch,{source,provider:meta.provider,zh:isZhFallback(),fields:true}),
         h('div',{className:'dqs-wallet-line'},...fields.map(([k,v])=>check(k,v))),
+        h('span',null,`底栏上游来源 · ${meta.provider||'未选供应商'} / ${meta.model||'未选模型'}`),
+        h('div',{style:{display:'flex',gap:8,alignItems:'center',minWidth:0}},h('select',{'aria-label':'底栏上游来源','data-wallet-direct':'',className:'dqs-select',style:{flex:'1 1 0%',minWidth:0,width:0},value:directSource(state,meta.provider,meta.model),disabled:!meta.provider||!meta.model||!state.settings.autoFollowModel||!!state.manualPeekAdapterId||state.loading[store.lastDock?.quotaKey],onChange:e=>{
+          updateDisplay({directAccounts:{...d.directAccounts,[accountKey(meta.provider,meta.model)]:e.target.value}});
+          const k=store.lastDock?.quotaKey||store.keyFor(meta.provider,meta.model,'');
+          store.setState(prev=>{const s=prev.snapshots[k];return s?{...prev,snapshots:{...prev.snapshots,[k]:{...s,walletNotice:undefined,directResult:null}}}:prev});
+        }},h('option',{value:''},'默认 · 当前接口'),...directOptions(state).filter(a=>a.id!==source?.adapterId).map(a=>h('option',{key:a.id,value:a.id},a.name))),h('button',{type:'button',className:'dqs-mini-btn',style:{flex:'none',width:'auto'},disabled:!meta.provider||!meta.model||!state.settings.autoFollowModel||!!state.manualPeekAdapterId||state.loading[store.lastDock?.quotaKey],onClick:()=>store.fetchQuota(meta.provider,meta.model,'','manual')},'刷新')),
+        h('div',{className:'dqs-hint'},'仅绑定当前供应商和模型。选择自定义 JSON 接口后，点击刷新同时查询上游。'),
         !active&&h('div',{className:'dqs-hint'},'当前没有金额型余额数据。'),
         d.temporary&&h('span',{role:'status'},'本次修改未能保存在浏览器中'));
     }
@@ -4756,7 +4882,9 @@ window.__ModuleLoader__.load({
       const settings=state.settings, last=store.lastDock;
       const t=createFallbackT(),zhFlag=isZhLocale(t);
       const modelInfo=last?.modelInfo||state.defaultModel||{};
-      const snapshot=state.snapshots[last?.quotaKey]||null;
+      const raw=state.snapshots[last?.quotaKey]||null;
+      const choice=dockView(raw,modelInfo.provider,display);
+      const snapshot=choice?.snapshot??raw;
       const dockSummary=state.dockSummaryByKey[last?.dockKey]||null;
       const wallet=balanceWallet(snapshot);
       const chip=settings.enabled&&['dock','both'].includes(settings.chipPlacement);
@@ -4784,7 +4912,7 @@ window.__ModuleLoader__.load({
       return h('div',{'data-dock-preview':'',style:{padding:'9px 12px',borderRadius:10,background:'var(--dsw-alias-interactive-bg-hover)',minWidth:0}},
         h('div',{className:'dqs-hint',style:{marginBottom:5}},'状态栏预览 · '+(live?'当前会话':last?'最近会话快照':'布局（暂无会话数据）')),
         h('div',{key:live?'live':'snapshot',ref,className:'dqs-dock-wrap',style:{pointerEvents:'none',justifyContent:'flex-start',width:'100%'}},live?null:h(Fragment,null,
-          chip&&display.visible?h('span',{className:'dqs-chip dqs-chip-dock'},wallet?walletVisual(display,wallet,modelInfo.model):quotaCaption('Wallet',formatCompactQuota(snapshot,settings.quotaDisplayMode,zhFlag)||'余额')):null,
+          chip&&display.visible?h('span',{className:'dqs-chip dqs-chip-dock'},wallet?walletVisual(display,wallet,modelInfo.model):choice?.keyQuota?keyVisual(display,raw,modelInfo.model,zhFlag):quotaCaption('Wallet',formatCompactQuota(snapshot,settings.quotaDisplayMode,zhFlag)||'余额')):null,
           showStats?(preview.length?preview:fallback):null,showStats&&display.gear!==false?quotaIcon('Settings'):null,!showStats&&!chip?'状态栏已关闭':null)));
     }
 
@@ -6400,6 +6528,10 @@ window.__ModuleLoader__.load({
 .dqs-pop-label{color:var(--dsw-alias-label-tertiary);font-size:12.5px;line-height:1.5;white-space:nowrap}
 .dqs-pop-val{color:var(--dsw-alias-label-primary);min-width:0}
 .dqs-pop-val-line{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px}
+.dqs-pop-val-line:has(.dqs-inline-mode){align-items:center;row-gap:5px}
+.dqs-pop-val-line .dqs-inline-mode{margin-inline-start:auto;max-width:100%;flex:0 0 auto}
+.dqs-pop-val-line .dqs-inline-mode .dqs-seg-btn{padding-inline:7px;font-size:12px}
+.dqs-pop-grid:has(.dqs-inline-mode)>.dqs-pop-label:first-child{padding-top:3px}
 .dqs-pop-bar-row{display:flex;align-items:center;gap:8px;margin-top:4px}
 .dqs-bar-track{flex:1;height:4px;border-radius:999px;background:var(--dsw-alias-interactive-bg-hover);overflow:hidden}
 .dqs-bar-fill{height:100%;border-radius:999px;transition:width .2s ease}

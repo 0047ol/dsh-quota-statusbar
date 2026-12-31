@@ -342,6 +342,26 @@ function pushExpiryFact(facts, expiresAt, days) {
   });
 }
 
+const sub2ApiUnrestricted = (mode) => mode === 'unrestricted' || mode === 'unlimited';
+
+/**
+ * Real account wallet returned by Sub2API /v1/usage. The explicit `balance` field wins.
+ * Without one, an unrestricted / balance-only key with no subscription reports its
+ * top-level `remaining` as the wallet. `quota.remaining` is key quota headroom, never a wallet.
+ */
+function sub2ApiAccountWallet(body) {
+  const explicit = toNumber(body.balance);
+  if (explicit !== null) return explicit;
+  const subscription = body.subscription && typeof body.subscription === 'object' ? body.subscription : null;
+  if (!subscription && (sub2ApiUnrestricted(body.mode) || body.mode === 'balance')) return toNumber(body.remaining);
+  return null;
+}
+
+function sub2ApiAccountBalance(body, currency) {
+  const wallet = sub2ApiAccountWallet(body);
+  return wallet === null ? null : { amount: round2(wallet), currency, note: 'account-wallet' };
+}
+
 /**
  * What one `/v1/usage` response carries beyond its windows, as card lines: the
  * key's total quota and expiry, today's and total requests and spend
@@ -382,11 +402,10 @@ function buildSub2ApiFacts(body, currency) {
       facts.push({ label, labelEn, value: `${fmt(periodUsed)} / ${fmt(periodLimit)}`, sub: `${round1(clampPct((periodUsed / periodLimit) * 100))}%` });
     }
     pushExpiryFact(facts, subscription.expires_at, null);
-  } else {
-    // Without a subscription an unrestricted key is pay-as-you-go, so `remaining` is the wallet balance.
-    const balance = toNumber(body.balance ?? (body.mode === 'unrestricted' ? body.remaining : null));
-    if (balance !== null) facts.push({ label: '钱包余额', labelEn: 'Wallet balance', value: fmt(balance) });
   }
+  // The real account wallet, from the same source as snapshot.balance (`quota.remaining` is not one).
+  const wallet = sub2ApiAccountWallet(body);
+  if (wallet !== null) facts.push({ label: '钱包余额', labelEn: 'Wallet balance', value: fmt(wallet) });
 
   pushExpiryFact(facts, body.expires_at, toNumber(body.days_until_expiry));
 
@@ -421,6 +440,15 @@ export function normalizeSub2ApiUsage(adapter, body, { source, now, def }) {
   const planText = (v) => (typeof v === 'string' && v.trim() ? v.trim() : '');
   const planName = planText(body.planName);
   const windows = [];
+  // Real unlimited plans are marked `unlimited`; finite modes keep their own level.
+  const level = sub2ApiUnrestricted(mode) ? 'unlimited' : mode;
+  const keyLimit = toNumber(body.quota?.limit);
+  const remaining = toNumber(body.quota?.remaining);
+  const keyUsed = toNumber(body.quota?.used) ?? (remaining !== null && keyLimit !== null ? Math.max(0,keyLimit-remaining) : null);
+  if (level !== 'unlimited' && keyLimit > 0 && keyUsed !== null) {
+    windows.push(makeWindow({id:'keyQuota', shortLabel:'密钥', shortLabelEn:'Key', label:'令牌额度', labelEn:'Token quota',
+      used:keyUsed, remaining:remaining ?? Math.max(0,keyLimit-keyUsed), total:keyLimit, unit:currency}));
+  }
 
   if (Array.isArray(body.rate_limits)) {
     for (const rl of body.rate_limits) {
@@ -479,21 +507,13 @@ export function normalizeSub2ApiUsage(adapter, body, { source, now, def }) {
   }
 
   if (windows.length > 0) {
-    const quota = body.quota && typeof body.quota === 'object' ? body.quota : null;
-    const balance = quota && toNumber(quota.remaining) !== null
-      ? {
-          amount: round2(toNumber(quota.remaining)),
-          currency,
-          parts: toNumber(quota.limit) !== null ? [{ label: '总额', labelEn: 'Limit', amount: round2(toNumber(quota.limit)) }] : [],
-        }
-      : null;
     return buildStatusSnapshot(adapter, {
       status: 'ok',
       kind: 'plan',
       source: `${source} (sub2api)`,
-      plan: { productName: planName || planText(body.plan_name) || def.name, version: 'Sub2API', level: mode, validEnd: '', renewAt: '' },
+      plan: { productName: planName || planText(body.plan_name) || def.name, version: 'Sub2API', level, validEnd: '', renewAt: '' },
       windows,
-      balance,
+      balance: sub2ApiAccountBalance(body, currency),
       facts: buildSub2ApiFacts(body, currency),
       coverage: def.name,
       coverageEn: def.name,
@@ -504,14 +524,14 @@ export function normalizeSub2ApiUsage(adapter, body, { source, now, def }) {
   }
 
   if (mode === 'balance' || mode === 'quota' || mode === 'quota_limited') {
-    const rem = toNumber(body.remaining ?? body.quota?.remaining ?? body.balance);
-    if (rem !== null) {
+    const account = sub2ApiAccountBalance(body, currency);
+    if (account) {
       return buildStatusSnapshot(adapter, {
         status: 'ok',
         kind: 'balance',
         source: `${source} (sub2api)`,
-        plan: { productName: def.name, version: 'Sub2API', level: mode, validEnd: '', renewAt: '' },
-        balance: { amount: round2(rem), currency },
+        plan: { productName: def.name, version: 'Sub2API', level, validEnd: '', renewAt: '' },
+        balance: account,
         facts: buildSub2ApiFacts(body, currency),
         coverage: def.name,
         coverageEn: def.name,
@@ -522,13 +542,14 @@ export function normalizeSub2ApiUsage(adapter, body, { source, now, def }) {
     }
   }
 
-  if (mode === 'unrestricted') {
+  if (sub2ApiUnrestricted(mode)) {
     return buildStatusSnapshot(adapter, {
       status: 'ok',
       kind: 'plan',
       source: `${source} (sub2api)`,
-      plan: { productName: planName ? `${def.name} · ${planName}` : `${def.name} (无限制)`, version: 'Sub2API', level: 'unrestricted', validEnd: '', renewAt: '' },
+      plan: { productName: planName ? `${def.name} · ${planName}` : `${def.name} (无限制)`, version: 'Sub2API', level: 'unlimited', validEnd: '', renewAt: '' },
       windows: [makeWindow({ id: 'plan', shortLabel: '无限', shortLabelEn: 'Unlim', label: '无限制套餐', labelEn: 'Unrestricted', usedPercent: 0, remainingPercent: 100 })],
+      balance: sub2ApiAccountBalance(body, currency),
       facts: buildSub2ApiFacts(body, currency),
       coverage: def.name,
       coverageEn: def.name,

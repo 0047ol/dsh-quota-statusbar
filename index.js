@@ -821,7 +821,22 @@ export function apply(ctx, config = {}) {
             const adapterId = parsed.searchParams.get('adapter') || '';
             const reasonRaw = parsed.searchParams.get('reason') || 'poll';
             const reason = reasonRaw === 'manual' || reasonRaw === 'hover' ? reasonRaw : 'poll';
-            const data = await service.getQuota({ provider, model, adapterId, reason });
+            // Explicit source queries (used by the "底栏上游来源" selector for JSON balance/plan
+            // sources) accept only manual + walletMode=passive requests for the built-in newapi
+            // adapter or an enabled custom JSON adapter. They never override the model route.
+            // walletMode=passive is forwarded to the registry as `passive`, which makes the read
+            // side-effect free: no cache write, no auto-redeem (nor its retry/invalidations), no
+            // issue report, no billing-facts cache and no shared inflight entry.
+            const passiveQuery = parsed.searchParams.get('walletMode') === 'passive';
+            if (parsed.searchParams.get('explicitSource') === '1') {
+              const cfg = settingsStore.get();
+              const allowed = adapterId === 'newapi' || cfg.customAdapters?.some(a => a.protocol === 'json' && a.enabled !== false && `custom:${a.id}` === adapterId);
+              if (!allowed || cfg.disabledAdapters?.includes(adapterId) || provider || model || reason !== 'manual' || !passiveQuery || registry.resolveAdapter({ adapterId }).adapter?.id !== adapterId) {
+                sendJson(res, 400, { ok: false, error: 'Upstream source unavailable' });
+                return;
+              }
+            }
+            const data = await service.getQuota({ provider, model, adapterId, reason, passive: passiveQuery });
             sendJson(res, 200, { ok: true, ...data });
             return;
           }

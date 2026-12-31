@@ -17,6 +17,7 @@
  */
 import {
   buildStatusSnapshot,
+  makeWindow,
   fetchJson,
   maybeFetchJson,
   quotaError,
@@ -95,7 +96,7 @@ function moneyOf(units) {
  * allowances and an active subscription. Every request is optional: a site without the endpoint,
  * or a token without the scope for it, only leaves its own line out.
  */
-async function collectAccountFacts(runtime, source, headers, user, units, signal) {
+async function collectAccountFacts(runtime, source, headers, user, units, signal, windows) {
   const money = moneyOf(units);
   const cash = (quotaUnits) => money(round2((quotaUnits / units.perUnit) * units.rate));
   const facts = [];
@@ -170,6 +171,16 @@ async function collectAccountFacts(runtime, source, headers, user, units, signal
     const end = toNumber(subscription.end_time);
     const resets = reset !== null && reset > 0 ? stamp(reset * 1000) : '';
     const expires = !resets && end !== null && end > 0 ? stamp(end * 1000) : '';
+    if (total > 0 && spent >= 0) {
+      const n = windows.length + 1;
+      const value = q => round2(q / units.perUnit * units.rate);
+      windows.push(makeWindow({
+        id: `subscription-${n}`, shortLabel: `套餐${n}`, shortLabelEn: `Plan ${n}`,
+        label: `订阅额度 ${n}`, labelEn: `Subscription ${n}`, usedPercent: spent / total * 100,
+        used: value(spent), total: value(total), remaining: value(Math.max(0,total-spent)), unit: units.currency,
+        resetsAt: resets ? reset * 1000 : expires ? end * 1000 : null, expires: Boolean(expires),
+      }));
+    }
     facts.push({
       label: '订阅额度',
       labelEn: 'Subscription',
@@ -310,7 +321,8 @@ export const newApiAdapter = {
     const statusData = statusBody?.data && typeof statusBody.data === 'object' ? statusBody.data : null;
     const units = newApiQuotaUnits(statusData);
     const today = await fetchTodayUsage(runtime, source, headers, units, now, signal);
-    const facts = await collectAccountFacts(runtime, source, headers, user, units, signal);
+    const windows = [];
+    const facts = await collectAccountFacts(runtime, source, headers, user, units, signal, windows);
     const label = newApiDisplayLabel(statusData);
     const who = label || this.shortName;
 
@@ -343,6 +355,7 @@ export const newApiAdapter = {
       kind: 'balance',
       source: source.source,
       balance: { amount, currency: units.currency, parts: [] },
+      windows,
       facts,
       coverage: `${who} 账户余额${factsZh ? ` · ${factsZh}` : ''}`,
       coverageEn: `${who} account balance${factsEn ? ` · ${factsEn}` : ''}`,
