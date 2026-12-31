@@ -78,6 +78,10 @@ test('normalizeSettings sanitizes bounds, enforces QUOTA_ custom refs, and strip
   assert.equal(normalizeSettings({ speedDisplayMode: 'invalid' }).speedDisplayMode, 'latest');
   assert.equal(s.refreshIntervalSec, 60);
   assert.equal(s.replaceNativeStats, true);
+  assert.equal(s.turnRateCompact, false);
+  assert.equal(normalizeSettings({}).turnRateCompact, false);
+  assert.equal(normalizeSettings({ turnRateCompact: true }).turnRateCompact, true);
+  assert.equal(normalizeSettings({ turnRateCompact: 'yes' }).turnRateCompact, false);
   assert.equal(s.dockItems.total, true);
   assert.equal(s.dockItems.speed, true);
   assert.equal(s.providerOverrides.grok.extra.teamId, 'team-1');
@@ -85,6 +89,76 @@ test('normalizeSettings sanitizes bounds, enforces QUOTA_ custom refs, and strip
   assert.equal('secretToken' in s.providerOverrides.grok.extra, false);
   // Custom HTTP adapters cannot read unrelated DSH provider credentials
   assert.ok(s.customAdapters[0].credentialRef.startsWith('QUOTA_CUSTOM_'));
+});
+
+
+async function previewClient(localStorage, React = {}, MutationObserver) {
+  const { runInNewContext } = await import('node:vm');
+  const source = await fs.readFile(new URL('../client.js', import.meta.url), 'utf8');
+  let client;
+  const window = { localStorage, __ModuleLoader__: { load({ factory }) { client = factory(() => React); } } };
+  runInNewContext(source.replace("inject: ['slots', 'locale'],",
+    "createDockDisplay, dockLayout, DockPreview, en, zh, inject: ['slots', 'locale'],"), { window, MutationObserver });
+  return client;
+}
+
+test('Dock gear defaults on, survives reload, can be restored and works without storage', async () => {
+  const data = new Map();
+  const { createDockDisplay } = await previewClient({ getItem: k => data.get(k), setItem: (k, v) => data.set(k, v) });
+  const display = createDockDisplay();
+  assert.equal(display.getSnapshot().gear, true);
+  const changes = [];
+  const stop = display.subscribe(() => changes.push(display.getSnapshot().gear));
+  display.setGear(false);
+  assert.equal(createDockDisplay().getSnapshot().gear, false);
+  stop();
+  display.setGear(true);
+  assert.deepEqual(changes, [false]);
+  assert.equal(createDockDisplay().getSnapshot().gear, true);
+  const memoryOnly = (await previewClient()).createDockDisplay();
+  memoryOnly.setGear(false);
+  assert.equal(memoryOnly.getSnapshot().gear, false);
+});
+
+test('Dock preview mirrors only dock controls and falls back to a localized layout on detach', async () => {
+  let live, effect, observer, disconnected = false;
+  const React = {
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    useSyncExternalStore: (_, read) => read(),
+    useState: () => [live, next => { live = next; }],
+    useEffect: fn => { effect = fn; },
+  };
+  class Observer {
+    constructor(read) { observer = read; }
+    observe() {}
+    disconnect() { disconnected = true; }
+  }
+  const { createDockDisplay, dockLayout, DockPreview, en, zh } = await previewClient(undefined, React, Observer);
+  const display = createDockDisplay();
+  const settings = { enabled: true, statusbarEnabled: true, chipPlacement: 'both', dockItems: { speed: true } };
+  const t = k => en[k];
+  const render = () => DockPreview({ display, settings, t });
+  const metric = { matches: () => true, textContent: '20 t/s' };
+  display.setDock({ children: [metric, { matches: () => false, textContent: 'popover' }] });
+  render();
+  const cleanup = effect();
+  assert.deepEqual([...live.labels], ['20 t/s']);
+  metric.textContent = '30 t/s';
+  observer();
+  assert.match(JSON.stringify(render()), /30 t\/s/);
+  cleanup();
+  assert.ok(disconnected);
+  display.setDock(null);
+  render().children[0].children[0].props.onChange({ currentTarget: { checked: false } });
+  assert.equal(display.getSnapshot().gear, false);
+  assert.match(JSON.stringify(render()), /Dock layout preview/);
+  assert.deepEqual([...dockLayout(settings, false, t)], ['Quota', en['item.speed']]);
+  settings.template = ' ${model} ';
+  assert.deepEqual([...dockLayout(settings, true, k => zh[k])], ['额度', '${model}', zh['an.gearTitle']]);
+  settings.statusbarEnabled = false;
+  assert.deepEqual([...dockLayout(settings, true, t)], ['Quota']);
+  settings.enabled = false;
+  assert.equal(dockLayout(settings, true, t).length, 0);
 });
 
 test('BigModel quota and subscription normalizers produce exact used/remaining and plan headline fields', () => {
@@ -274,7 +348,7 @@ test('Custom HTTP adapter, drop-in .mjs adapter, and programmatic registerAdapte
   }
 });
 
-test('compact turn action falls back to the original footer and labels estimates in both locales', async () => {
+test('compact turn action is independent, falls back to the original footer, and labels estimates in both locales', async () => {
   const source = await fs.readFile(new URL('../client.js', import.meta.url), 'utf8');
   let client, layout, seat, mode;
   const window = { __ModuleLoader__: { load: entry => { client = entry; } } };
@@ -300,10 +374,23 @@ test('compact turn action falls back to the original footer and labels estimates
   const action = slots['conversation.chat.assistant-actions'].component();
   const tail = { querySelector: selector => selector === `.${action.props.className}` ? target : null };
   const target = { closest: () => tail };
-  const turn = { avgTps: 42, segments: 2, ttftMs: 300, estCostCny: 1.25, isFallbackPrice: true };
-  const store = { getSnapshot: () => ({ settings: { enabled: true, turnRateLineEnabled: true },
+  const turn = { avgTps: 42, segments: 2, ttftMs: 300, estCostCny: 1.25, isFallbackPrice: true,
+    endTs: 1700000000000 };
+  const settings = { enabled: true, turnRateLineEnabled: true, turnRateCompact: true };
+  const store = { getSnapshot: () => ({ settings,
     dockSummaryByKey: { 's|': { sessionTurns: { 7: turn } } } }) };
   const render = lang => Footer({ ...options.inject(), store, sessionId: 's', turn: { turn: 7 }, t: () => lang });
+  // The compact style is opt-in and must not change the default full footer line.
+  settings.turnRateCompact = false;
+  assert.equal(render('en').props.className, 'dqs-turn-rate');
+  assert.equal(render('en').props['data-dsh-turn-rate'], '7');
+  settings.turnRateLineEnabled = false;
+  assert.equal(render('en'), null);
+  settings.turnRateLineEnabled = true;
+  settings.turnRateCompact = true;
+  // Regression guard for a nullish hostTurn when a cost is available.
+  assert.match(source, /hostTurn\?\.isFallbackPrice/);
+  assert.doesNotMatch(source, /typeof hostTurn\.isFallbackPrice/);
   for (const lang of ['en', 'zh']) {
     seat = null; mode = '';
     const compact = render(lang);
@@ -322,6 +409,7 @@ test('compact turn action falls back to the original footer and labels estimates
     assert.match(text, lang === 'zh' ? /非实际扣费/ : /not a charge/);
     assert.match(text, lang === 'zh' ? /通用参考价/ : /Fallback rates/);
     assert.match(text, lang === 'zh' ? /首字延迟/ : /TTFT/);
+    assert.match(text, lang === 'zh' ? /时间/ : /Time/);
     button()[0].props.onClick({ stopPropagation() {} });
     assert.equal(button()[0].props['aria-expanded'], false);
   }
@@ -391,6 +479,81 @@ test('Hover refresh enforces 60s throttle while manual refresh bypasses cache im
   }
 });
 
+// Exercise the browser factory without adding React or a DOM to the host test suite.
+async function loadMenuField(React, document, Menu) {
+  const source = await fs.readFile(new URL('../client.js', import.meta.url), 'utf8');
+  const vm = await import('node:vm');
+  let factory;
+  const window = { __ModuleLoader__: { load: entry => { factory = entry.factory; } } };
+  vm.runInNewContext(source.replace('function QuotaPopover(',
+    'return { MenuField, shouldDismissPanel, isPanelTarget }; function QuotaPopover('), { window, document });
+  return factory(name => {
+    if (name === 'react') return React;
+    if (name === 'react-dom') return {};
+    if (name === '@deepseek-ai/dsh-client-ui-primitives' && Menu) return { Menu };
+    throw new Error(`Unavailable: ${name}`);
+  });
+}
+
+test('menu fields use native selects when the client has no primitives', async () => {
+  assert.equal((await loadMenuField({}, {})).MenuField, 'select');
+});
+
+test('menu fields handle keyboard, hover lock, controlled values and portal dismissal', async () => {
+  let expanded = false, cleanup, list;
+  const React = {
+    createElement: (type, props, children) => ({ type, props: { ...props, children } }),
+    Children: { toArray: children => children.flat() }, isValidElement: child => !!child?.props,
+    useRef: current => ({ current }), useCallback: fn => fn,
+    useState: () => [expanded, next => { expanded = next; }],
+    useEffect: effect => { cleanup?.(); cleanup = effect(); },
+  };
+  const Menu = () => {};
+  const document = { querySelector: selector => selector === list };
+  const { MenuField, shouldDismissPanel, isPanelTarget } = await loadMenuField(React, document, Menu);
+  const locks = [], changes = [];
+  const option = (value, disabled) => React.createElement('option', { value, disabled }, `Label ${value}`);
+  const render = disabled => MenuField({
+    value: '', disabled, children: [option(''), [option(60), option(90, true)]], 'aria-label': 'Interval',
+    onFocus: () => locks.push(true), onBlur: () => locks.push(false),
+    onChange: e => changes.push([e.target.value, e.currentTarget.value]),
+  });
+  const initial = render();
+  assert.equal(initial.type, Menu);
+  assert.equal(initial.props.anchor.props['aria-label'], 'Interval');
+  initial.props.anchor.props.onKeyDown({ key: 'ArrowDown', preventDefault() {} });
+  const menu = render().props;
+  assert.equal(menu.open && menu.portal, true);
+  assert.equal(menu.selectedId, menu.items[0].id);
+  assert.deepEqual(locks, [true]);
+  list = `.${menu.listClassName}`;
+  assert.equal(isPanelTarget({ closest: document.querySelector }), true);
+  assert.equal(isPanelTarget({}, null, { contains: () => false }), false);
+  assert.equal(shouldDismissPanel({ key: 'Escape' }), false);
+  menu.onClose();
+  list = null;
+  assert.equal(render().props.open, false);
+  assert.deepEqual(locks, [true, false]);
+  assert.equal(shouldDismissPanel({ key: 'Escape', defaultPrevented: true }), false);
+  assert.equal(shouldDismissPanel({ key: 'Escape' }), true);
+  initial.props.anchor.props.onClick({ stopPropagation() {} });
+  assert.equal(render().props.open, true);
+  for (const item of menu.items) menu.onSelect(item.id);
+  assert.equal(render().props.open, false);
+  const busy = render(true).props;
+  assert.equal(busy.anchor.props.disabled, true);
+  busy.onSelect(menu.items[1].id);
+  assert.deepEqual(changes, [['60', '60']]);
+});
+
+test('portal menu list outranks the quota popover even when the host injects its stylesheet last', async () => {
+  const source = await fs.readFile(new URL('../client.js', import.meta.url), 'utf8');
+  // DSH's Menu portal uses z-index:1100; the plugin popover uses 1200. The list
+  // must win by specificity/importance, not by stylesheet order.
+  assert.match(source, /\.dqs-popover,\.dqs-analytics-pop\{[^}]*z-index:1200/);
+  assert.match(source, /\.dqs-field-list\{[^}]*z-index:1301 !important/);
+});
+
 test('SessionAnalyticsService decodes multi-frame zstd logs and computes speed calendar, tokens, and tools', async () => {
   const dir = await makeTempDir('dqs-analytics-');
   const sessDir = path.join(dir, '--proj--', 'session-test-1');
@@ -450,6 +613,75 @@ test('SessionAnalyticsService decodes multi-frame zstd logs and computes speed c
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }
+});
+
+test('Custom analytics dates include both local days and exclude adjacent midnights', async () => {
+  const start = new Date(2024, 1, 29).getTime();
+  const next = new Date(2024, 2, 1).getTime();
+  const end = new Date(2024, 2, 2).getTime();
+  const events = [start - 1, start, next - 1, next, end - 1, end].flatMap((time, i) => [
+    { type: 'model/selection', time, data: { model: i % 2 ? 'A' : 'B' } },
+    { type: 'assistant/message', time, data: { turn: i + 1, usage: { outputTokens: 2 ** i } } },
+    { type: 'tool/result', time, data: { name: 'read' } },
+  ]);
+  const session = parseSessionEventsText([events.map((e) => JSON.stringify(e)).join('\n')], { sessionId: 'example' });
+  const svc = new SessionAnalyticsService({ now: () => end });
+  svc.ensureScanned = async () => {};
+  svc._allSessions = () => [session];
+  const query = (range, options) => svc.getAnalytics({ range, month: '2024-02', ...options });
+  const first = await query('dates:2024-02-29:2024-02-29');
+  const second = await query('dates:2024-03-01:2024-03-01');
+  const range = 'dates:2024-02-29:2024-03-01';
+  const both = await query(range);
+  assert.equal(both.appliedDates, range);
+  assert.equal(first.summary.totalTokens, 6);
+  assert.equal(second.summary.totalTokens, 24);
+  for (const key of ['totalTokens', 'requests', 'toolCalls']) {
+    assert.equal(both.summary[key], first.summary[key] + second.summary[key]);
+  }
+  assert.equal(both.summary.toolCalls, 4);
+  assert.deepEqual(both.dailySeries.map((d) => d.totalTokens), [6, 24]);
+  assert.deepEqual(both.calendarDays.map((d) => d.day), ['2024-02-29']);
+  assert.equal((await query(range, { models: ['A'] })).summary.totalTokens, 10);
+  assert.equal((await query(range, { scope: 'session', sessionId: 'other' })).summary.requests, 0);
+  for (const invalid of ['dates:2024-02-30:2024-03-01', 'dates:2024-03-01:2024-02-29', 'dates:2024-02-29:']) {
+    await assert.rejects(query(invalid), /Invalid date range/);
+  }
+});
+
+test('Client date row validates the range inline and exposes stable date hooks', async () => {
+  const clientSource = await fs.readFile(new URL('../client.js', import.meta.url), 'utf8');
+  const start = clientSource.indexOf('    function localToday()');
+  const end = clientSource.indexOf('    function AnalyticsPopover(', start);
+  assert.ok(start >= 0 && end > start);
+  const vm = await import('node:vm');
+  const pad2 = n => String(n).padStart(2, '0');
+  const React = { useState: init => [typeof init === 'function' ? init() : init, () => {}] };
+  const h = (type, props, ...children) => ({ type, props: props || {}, children });
+  const { useDates, DateRow, localToday } = vm.runInNewContext(
+    clientSource.slice(start, end) + '\n({ localToday, useDates, DateRow })', { React, h, pad2 });
+  assert.match(localToday(), /^\d{4}-\d{2}-\d{2}$/);
+  const dates = useDates();
+  assert.equal(dates.valid, true);
+  assert.match(dates.range, /^dates:\d{4}-\d{2}-\d{2}:\d{4}-\d{2}-\d{2}$/);
+  const t = key => ({ 'an.from': 'From', 'an.to': 'To', 'an.singleDay': 'Single day', 'an.invalidDates': 'Check the date range' }[key] || key);
+  const find = (node, pred) => {
+    if (!node || typeof node !== 'object') return null;
+    if (pred(node)) return node;
+    for (const child of node.children || []) {
+      const found = find(child, pred);
+      if (found) return found;
+    }
+    return null;
+  };
+  const row = DateRow({ dates: { today: '2026-12-29', from: '2026-12-29', setFrom() {}, until: '', setUntil() {}, valid: true }, t });
+  assert.ok(find(row, n => n.props && n.props['data-dqs-from'] === ''));
+  assert.ok(find(row, n => n.props && n.props['data-dqs-until'] === ''));
+  assert.equal(find(row, n => n.props && n.props.role === 'alert'), null);
+  const bad = DateRow({ dates: { today: '2026-12-29', from: '2026-12-20', setFrom() {}, until: '2026-12-19', setUntil() {}, valid: false }, t });
+  const alert = find(bad, n => n.props && n.props.role === 'alert');
+  assert.ok(alert);
+  assert.ok(alert.children.includes('Check the date range'));
 });
 
 test('DeepSeek dual-credential routing works cleanly for both-configured, account-only, and apikey-only', async () => {
@@ -1098,5 +1330,82 @@ test('Host apply() enforces credential allowlist, lossless JSON tool output, and
     if (prevDshHome === undefined) delete process.env.DSH_HOME;
     else process.env.DSH_HOME = prevDshHome;
     await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('dock and turn icons prefer DSH primitives and degrade per glyph or missing module', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const source = await fs.readFile(new URL('../client.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(source, /\p{Extended_Pictographic}/u);
+  let client;
+  const window = { __ModuleLoader__: { load: entry => { client = entry; } } };
+  runInNewContext(source, { window, document: { documentElement: { lang: 'en' } } });
+  const react = {
+    createElement(type, props, ...children) {
+      for (const key of ['title', 'aria-label']) {
+        if (props?.[key] != null) assert.equal(typeof props[key], 'string');
+      }
+      return { type, props, children };
+    },
+    useSyncExternalStore: (_, read) => read(), useMemo: read => read(),
+    useState: initial => [initial, () => {}], useCallback: fn => fn, useEffect() {},
+  };
+  const summary = {
+    session: { avgTps: 42, steps: 1, billedInput: 10, toolCalls: 1 },
+    today: { totalTokens: 10 }, all: { totalTokens: 20 },
+    sessionTurns: { 1: { avgTps: 42, endTs: 1700000000000 } },
+  };
+  const store = { keyFor: () => '', getSnapshot: () => ({
+    settings: { enabled: true, statusbarEnabled: true, turnRateLineEnabled: true,
+      dockItems: { speed: true, session: true, counts: true, today: true, total: true, tools: true } },
+    snapshots: {}, dockSummaryByKey: { 's|': summary },
+  }) };
+  const icons = { IconGaugeOutlineRegular() {}, IconGaugeOutlineMedium() {}, IconSettingsOutlineMedium() {} };
+  for (const available of [true, false]) {
+    const plugin = client.factory(id => {
+      if (id === 'react') return react;
+      if (id === 'react-dom') return {};
+      if (available && id === '@deepseek-ai/dsh-client-ui-primitives') return icons;
+      throw new Error(`Missing module: ${id}`);
+    });
+    const slots = {};
+    plugin.apply({ effect() {}, slots: {
+      inject(_, setup) { setup(); }, register({ id }, component) { slots[id] = component; },
+    } });
+    const dock = slots['quota-statusbar']({ store, sessionId: 's' });
+    const footer = slots['quota-turn-rate']({ store, sessionId: 's', turn: 1 });
+    const nodes = [];
+    function visit(node) {
+      if (Array.isArray(node)) return node.forEach(visit);
+      if (typeof node === 'string') assert.doesNotMatch(node, /\[object Object\]/);
+      if (!node?.children) return;
+      nodes.push(node);
+      visit(node.children);
+    }
+    visit([dock, footer]);
+    const keys = ['speed', 'ttft', 'counts', 'durations', 'session', 'cache'];
+    const full = { ...summary, session: { ...summary.session, avgTtftMs: 200, cacheHitPercent: 0, llmMs: 550 } };
+    for (let mask = 0; mask < 64; mask++) {
+      const dockItems = Object.fromEntries(keys.map((key, i) => [key, Boolean(mask & (1 << i))]));
+      const state = { ...store.getSnapshot(), dockSummaryByKey: { 's|': full } };
+      state.settings = { ...state.settings, dockItems };
+      const start = nodes.length;
+      visit(slots['quota-statusbar']({ store: { ...store, getSnapshot: () => state }, sessionId: 's' }));
+      const buttons = nodes.splice(start).filter(n => n.props?.['data-dqs-metric']);
+      assert.deepEqual(buttons.map(n => n.props['data-dqs-metric']).sort(), keys.filter(k => dockItems[k]).sort());
+      for (const button of buttons) assert.ok(button.props['aria-label']);
+    }
+    const gear = nodes.find(n => n.props?.className?.includes('dqs-dock-gear'));
+    assert.ok(gear.props['aria-label']);
+    assert.equal(gear.children[0].type, available ? icons.IconSettingsOutlineMedium : 'svg');
+    assert.equal(nodes.filter(n => n.type === icons.IconGaugeOutlineRegular).length, available ? 2 : 0);
+    const fallbacks = nodes.filter(n => n.type === 'svg');
+    assert.equal(fallbacks.length, available ? 6 : 9);
+    for (const svg of fallbacks) {
+      assert.equal(svg.props['aria-hidden'], 'true');
+      assert.equal(svg.props.focusable, 'false');
+      assert.equal(svg.props.stroke, 'currentColor');
+      assert.match(svg.children[0].props.d, /^M/);
+    }
   }
 });

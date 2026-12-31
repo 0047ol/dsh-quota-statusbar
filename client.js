@@ -9,7 +9,7 @@
  *    Token Breakdown, and Tool Latency Ranking) + clean shadowing of duplicate native pills
  *  - `plugins.bundle.config`: 3-tab settings card (Display & Template, Providers, Extensions)
  *
- * Uses only browser-bundled `react` and `react-dom` plus DSH `--dsw-*` theme tokens.
+ * Uses browser-bundled React, ReactDOM, UI primitives and DSH `--dsw-*` theme tokens.
  */
 window.__ModuleLoader__.load({
   id: 'dsh-quota-statusbar',
@@ -18,6 +18,43 @@ window.__ModuleLoader__.load({
     const ReactDOM = require('react-dom');
     const h = React.createElement;
     const Fragment = React.Fragment;
+
+    // DSH theme sprite first. Older clients and missing glyphs use the same 16px stroke grid.
+    let quotaPrimitives;
+    try { quotaPrimitives = require('@deepseek-ai/dsh-client-ui-primitives'); } catch { /* older DSH */ }
+    const metricIcons = {
+      counts: 'Gauge', speed: 'Bolt', ttft: 'AlarmClock', session: 'Transfer', cache: 'Database',
+      durations: 'Clock', today: 'Calendar', total: 'FolderOpen', tools: 'Wrench',
+    };
+    const quotaPaths = {
+      Database:'M2 4a6 2.5 0 1 0 12 0a6 2.5 0 1 0-12 0M2 4v8a6 2.5 0 0 0 12 0V4M2 8a6 2.5 0 0 0 12 0',
+      AlarmClock:'M2 4l2-2m8 0 2 2 M13.5 9a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0 M8 6v3l2 1',
+      Transfer:'M1.5 5h12L10 1.8M14.5 11h-12l3.5 3.2',
+      Bolt:'M9.2 1 2.5 9H7l-.6 6L13.5 7H9z',
+      Settings: 'M6 2l.5-1h3l.5 1 1 1 2-.2 1.5 2.6-1.2 1.5v2.2l1.2 1.5-1.5 2.6-2-.2-1 1-.5 1h-3L6 14l-1-1-2 .2-1.5-2.6 1.2-1.5V6.9L1.5 5.4 3 2.8l2 .2z M10.5 8a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0',
+      Check: 'M2.5 8l3.5 3.5L13.5 4', Close: 'M3.5 3.5l9 9m0-9-9 9',
+      ChevronLeft: 'M10 3L5 8l5 5', ChevronRight: 'M6 3l5 5-5 5', ChevronDown: 'M3 6l5 5 5-5',
+      WarningTriangle: 'M8 1.5L15 14H1z M8 6v3m0 2.2v.1',
+      Refresh: 'M14 6a6 6 0 1 0 0 4 M14 2v4h-4', Plus: 'M8 2v12M2 8h12',
+      Gauge: 'M2 12a6.5 6.5 0 1 1 12 0H2z M8 10l3-4',
+      Data: 'M2 14h12M3 11V7m5 4V2m5 9V5',
+      Clock: 'M14.5 8a6.5 6.5 0 1 1-13 0 6.5 6.5 0 1 1 13 0 M8 4v4l3 2',
+      FolderOpen: 'M1.5 12V3h5l2 2h5v2M1.5 13l2-6H15l-2 6z',
+      Chat: 'M4 2h8q2 0 2 2v6q0 2-2 2H7l-4 2v-2q-1 0-1-2V4q0-2 2-2z M5 6h6M5 9h4',
+      Calendar: 'M2 3.5h12V14H2z M5 1.5v4m6-4v4M2 7h12M5 10h2',
+      Wrench: 'M14 4.5a4 4 0 0 1-5 5L4.5 14A1.8 1.8 0 0 1 2 11.5L6.5 7a4 4 0 0 1 5-5L9 4.5 11.5 7z',
+    };
+    function quotaIcon(name, size = 13) {
+      const Component = quotaPrimitives?.[`Icon${name}OutlineRegular`] ?? quotaPrimitives?.[`Icon${name}OutlineMedium`];
+      const className = 'dqs-icon';
+      return Component ? h(Component, { size, className }) : h('svg', {
+        className, width: size, height: size, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor',
+        strokeWidth: 1.3, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true', focusable: 'false',
+      }, h('path', { d: quotaPaths[name] }));
+    }
+    function quotaCaption(name, label) {
+      return h(Fragment, null, quotaIcon(name), ' ', label);
+    }
 
     const PLUGIN_ID = 'dsh-quota-statusbar';
     const LOCALE_NS = 'dsh-quota-statusbar';
@@ -132,6 +169,12 @@ window.__ModuleLoader__.load({
       'an.range30d': '30天',
       'an.rangeMonth': '本月',
       'an.rangeAll': '全部',
+      'an.rangeCustom': '自定义',
+      'an.from': '从',
+      'an.to': '至',
+      'an.singleDay': '仅当天',
+      'an.invalidDates': '请检查日期范围',
+      'an.datesUnavailable': '日期筛选尚未加载，请重启 DSH 后再试。',
       'an.modelFilter': '模型筛选',
       'an.selectedModels': '已选 {sel}/{total}',
       'an.avgSpeedHead': '平均速度 · {models} 模型 · {turns} 轮',
@@ -173,7 +216,7 @@ window.__ModuleLoader__.load({
       'an.gearTitle': '状态栏快捷开关',
       'an.gearHint': '按需勾选，保持底部简洁不拥挤；完整模板与多供应商设置见「设置 → 插件」。',
       'item.speed': '生成速度 (tok/s)',
-      'item.ttft': '出字前等待 (TTFT)',
+      'item.ttft': '首字延迟 (TTFT)',
       'item.session': '本会话入/出 Token',
       'item.cache': '缓存命中率',
       'item.counts': '轮数与步数',
@@ -214,10 +257,17 @@ window.__ModuleLoader__.load({
       'sec.statusbarEnabledHint': '在输入框下方显示可点击的速度、用量、工具短胶囊，点击各项展开交互明细弹窗。',
       'sec.turnRateLine': '每轮回答末尾显示速率与费用小结行',
       'sec.turnRateLineHint': '在每轮 AI 回复末尾显示本轮速度、首字延迟、输出/生成耗时、分段与峰值、会话均速及预估费用。',
+      'sec.turnRateCompact': '每轮小结使用紧凑按钮',
+      'sec.turnRateCompactHint': '开启后把每轮小结折叠为紧凑按钮，悬停或点击查看完整明细；关闭时保留完整行，默认关闭。',
       'sec.replaceNative': '替代 DSH 默认统计栏',
       'sec.replaceNativeHint': '开启后自动隐藏 DSH 默认统计胶囊与旧统计行，彻底消除底部拥挤。',
+      'sec.showGear': '显示底栏快捷设置按钮（此浏览器）',
+      'sec.livePreview': '底栏预览 · 当前会话',
+      'sec.layoutPreview': '底栏布局预览 · 实际显示取决于会话数据',
+      'sec.emptyDock': '当前没有可显示的底栏项目',
+      'sec.quotaChip': '额度',
       'sec.dockItems': '底部默认显示项（模板留空时生效）',
-      'sec.dockItemsHint': '建议保持 3–4 项最清爽，其余项可随时在底部 ⚙ 快捷面板切换。',
+      'sec.dockItemsHint': '建议保持 3–4 项最清爽，其余项可随时在底部快捷设置面板切换。',
       'sec.template': '自定义文本模板（${变量} 语法，留空使用交互胶囊栏）',
       'sec.templateHint': '填写后以单行模板展示；点击下方变量芯片插入到光标处，回车或失焦即保存。',
       'sec.templatePlaceholder': '留空=ZCode 风格可点击交互状态栏；或输入如 ${tps} tok/s | 缓存 ${cache}% | ${quota}',
@@ -416,6 +466,12 @@ window.__ModuleLoader__.load({
       'an.range30d': '30d',
       'an.rangeMonth': 'Month',
       'an.rangeAll': 'All',
+      'an.rangeCustom': 'Custom',
+      'an.from': 'From',
+      'an.to': 'To',
+      'an.singleDay': 'Single day',
+      'an.invalidDates': 'Check the date range',
+      'an.datesUnavailable': 'Date filtering is unavailable. Restart DSH and try again.',
       'an.modelFilter': 'Models',
       'an.selectedModels': '{sel}/{total} selected',
       'an.avgSpeedHead': 'Avg speed · {models} models · {turns} turns',
@@ -457,7 +513,7 @@ window.__ModuleLoader__.load({
       'an.gearTitle': 'Quick dock settings',
       'an.gearHint': 'Toggle items to keep the dock uncluttered. Full template & providers live in Settings → Plugins.',
       'item.speed': 'Generation speed (tok/s)',
-      'item.ttft': 'First-output wait (TTFT)',
+      'item.ttft': 'Time to first token (TTFT)',
       'item.session': 'Session in/out tokens',
       'item.cache': 'Cache hit rate',
       'item.counts': 'Turns & steps',
@@ -497,10 +553,17 @@ window.__ModuleLoader__.load({
       'sec.statusbarEnabledHint': 'Show clickable Speed, Token, and Tool pills below the composer.',
       'sec.turnRateLine': 'Show per-turn rate & cost footer line',
       'sec.turnRateLineHint': 'Display model, turn tok/s, TTFT, output/duration, segments, peak/avg speed, and estimated cost below each completed reply.',
+      'sec.turnRateCompact': 'Use compact button for per-turn summary',
+      'sec.turnRateCompactHint': 'Collapse the per-turn summary into a compact button; hover or click for the full details. Off keeps the full line and is the default.',
       'sec.replaceNative': 'Replace default DSH stats bar',
       'sec.replaceNativeHint': 'Shadow DSH default stats pills so the dock shows one clean, uncluttered bar.',
+      'sec.showGear': 'Show dock quick settings button in this browser',
+      'sec.livePreview': 'Dock preview · Current session',
+      'sec.layoutPreview': 'Dock layout preview · Actual items depend on session data',
+      'sec.emptyDock': 'No dock items to display',
+      'sec.quotaChip': 'Quota',
       'sec.dockItems': 'Default dock items (when template is empty)',
-      'sec.dockItemsHint': 'Keep 3–4 items enabled for an airy dock; toggle anytime from the ⚙ button.',
+      'sec.dockItemsHint': 'Keep 3–4 items enabled for an airy dock; toggle anytime from the quick settings button.',
       'sec.template': 'Custom text template (${variable} syntax, empty = interactive dock)',
       'sec.templateHint': 'Click a variable chip to insert at cursor; press Enter or blur to save.',
       'sec.templatePlaceholder': 'Empty = interactive ZCode-style pills; or e.g. ${tps} tok/s | Cache ${cache}% | ${quota}',
@@ -889,6 +952,63 @@ window.__ModuleLoader__.load({
       return `${Math.floor(whole / 3600)}h${Math.floor((whole % 3600) / 60)}m`;
     }
 
+    let FieldMenu;
+    try { FieldMenu = require('@deepseek-ai/dsh-client-ui-primitives').Menu; } catch { /* older clients */ }
+    const MenuField = FieldMenu ? MenuFieldButton : 'select';
+    const FIELD_LIST = '.dqs-field-list';
+
+    // Portal events reach document outside the panel. Let Menu handle the first Escape.
+    function shouldDismissPanel(event) {
+      return event.key === 'Escape' && !event.defaultPrevented && !document.querySelector(FIELD_LIST);
+    }
+
+    function isPanelTarget(target, anchor, panel) {
+      return !!(target?.closest?.(FIELD_LIST) || anchor?.contains(target) || panel?.contains(target));
+    }
+
+    function MenuFieldButton({ children, value, disabled, onChange, onFocus, onBlur, onMouseDown, className = '', ...attrs }) {
+      const anchorRef = React.useRef(null);
+      const [expanded, setExpanded] = React.useState(false);
+      const close = React.useCallback(() => setExpanded(false), []);
+      const items = React.Children.toArray(children).filter(React.isValidElement).map(({ props }, index) => ({
+        id: `field-${index}`, label: props.children, value: String(props.value ?? props.children), disabled: !!props.disabled,
+      }));
+      const selected = items.find(item => item.value === String(value)) ?? items[0];
+      const inactive = disabled || !items.length;
+      const open = expanded && !inactive;
+      // Hold the hover popover while focus moves from the button into the portal.
+      React.useEffect(() => {
+        if (inactive) close();
+        if (!open) return;
+        onFocus?.();
+        return () => onBlur?.();
+      }, [open, inactive, close]);
+
+      const anchor = h('button', {
+        ...attrs, ref: anchorRef, type: 'button', disabled: inactive,
+        className: `${className} dqs-field-button`, 'aria-haspopup': 'menu', 'aria-expanded': open,
+        onClick: e => { e.stopPropagation(); setExpanded(!open); },
+        onKeyDown: e => {
+          if (!open && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+            e.preventDefault();
+            setExpanded(true);
+          }
+        },
+      }, h('span', null, selected?.label));
+      return h(FieldMenu, {
+        open, anchor, anchorRef, items, selectedId: selected?.id, onClose: close,
+        compact: true, portal: true, minWidthFromAnchor: true, maxVisibleRows: 8,
+        className: 'dqs-field-wrap', listClassName: FIELD_LIST.slice(1),
+        onSelect: id => {
+          const item = items.find(entry => entry.id === id);
+          close();
+          if (inactive || !item || item.disabled || item.value === String(value)) return;
+          const field = { value: item.value };
+          onChange?.({ target: field, currentTarget: field });
+        },
+      });
+    }
+
     function formatDuration(ms) {
       const v = Number(ms) || 0;
       if (v <= 0) return '0s';
@@ -1098,6 +1218,7 @@ window.__ModuleLoader__.load({
       speedDisplayMode: 'latest',
       statusbarEnabled: true,
       turnRateLineEnabled: true,
+      turnRateCompact: false,
       replaceNativeStats: true,
       hideExternalStatsConfig: true,
       dockItems: DEFAULT_DOCK_ITEMS,
@@ -1234,8 +1355,36 @@ window.__ModuleLoader__.load({
       return React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
     }
 
+    // Only the visibility flag is persisted. Never cache session readings in storage.
+    function createDockDisplay() {
+      const key = `${PLUGIN_ID}:showGear`;
+      let gear = true;
+      try { gear = window.localStorage.getItem(key) !== 'false'; } catch {}
+      let value = { gear, dock: null };
+      const listeners = new Set();
+      function update(next) {
+        value = next;
+        for (const notify of listeners) notify();
+      }
+      return {
+        getSnapshot: () => value,
+        subscribe(notify) {
+          listeners.add(notify);
+          return () => listeners.delete(notify);
+        },
+        setDock(dock) {
+          if (dock !== value.dock) update({ ...value, dock });
+        },
+        setGear(visible) {
+          try { window.localStorage.setItem(key, String(visible)); } catch {}
+          update({ ...value, gear: visible });
+        },
+      };
+    }
+
     class ClientQuotaStore {
       constructor() {
+        this.dockDisplay = createDockDisplay();
         this.listeners = new Set();
         this.state = {
           settingsLoaded: false,
@@ -1504,7 +1653,12 @@ window.__ModuleLoader__.load({
         if (month) qs.set('month', month);
         if (models.length) qs.set('models', models.join(','));
         if (Number(sinceMs) > 0) qs.set('sinceMs', String(Math.round(Number(sinceMs))));
-        return apiRequest(`/analytics?${qs.toString()}`, { timeoutMs: 20_000 });
+        const result = await apiRequest(`/analytics?${qs.toString()}`, { timeoutMs: 20_000 });
+        // Older hosts echo unknown ranges but return all-time totals.
+        if (range.startsWith('dates:') && result?.appliedDates !== range) {
+          throw new Error(createFallbackT()('an.datesUnavailable'));
+        }
+        return result;
       }
 
       async fetchQuota(provider, model, adapterId = '', reason = 'poll') {
@@ -1892,6 +2046,7 @@ window.__ModuleLoader__.load({
     }) {
       const zhFlag = isZhLocale(t);
       const [cycleTab, setCycleTab] = React.useState('5h');
+      const cycleDates = useDates();
       const [cycleState, setCycleState] = React.useState({ loading: false, error: '', data: null, loadedKey: '' });
 
       React.useEffect(() => {
@@ -1903,7 +2058,13 @@ window.__ModuleLoader__.load({
         const nowMs = Date.now();
         let sinceMs = 0;
         let range = 'all';
-        if (cycleTab === '5h') {
+        if (cycleTab === 'custom') {
+          range = cycleDates.range;
+          if (!range) {
+            setCycleState({ loading: false, error: t('an.invalidDates'), data: null, loadedKey: '' });
+            return;
+          }
+        } else if (cycleTab === '5h') {
           sinceMs = nowMs - 5 * 3600_000;
         } else if (cycleTab === '7d') {
           sinceMs = nowMs - 7 * 86_400_000;
@@ -1914,8 +2075,8 @@ window.__ModuleLoader__.load({
           sinceMs = d.getTime();
           range = 'month';
         }
-        const key = `${cycleTab}:${snapshot?.adapterId || ''}`;
-        setCycleState((prev) => ({ ...prev, loading: true, error: '' }));
+        const key = `${cycleTab}:${range}:${snapshot?.adapterId || ''}`;
+        setCycleState((prev) => ({ ...prev, data: prev.loadedKey === key ? prev.data : null, loading: true, error: '' }));
         void store.fetchAnalytics({ scope: 'all', range, sinceMs }).then((res) => {
           if (cancelled) return;
           setCycleState({ loading: false, error: '', data: res, loadedKey: key });
@@ -1924,7 +2085,7 @@ window.__ModuleLoader__.load({
           setCycleState({ loading: false, error: err?.message || t('pop.cycleError'), data: null, loadedKey: key });
         });
         return () => { cancelled = true; };
-      }, [cycleTab, snapshot?.adapterId, snapshot?.fetchedAt, store, t]);
+      }, [cycleTab, cycleDates.range, snapshot?.adapterId, snapshot?.fetchedAt, store, t]);
 
       React.useEffect(() => {
         if (pinned && panelRef.current && typeof panelRef.current.focus === 'function') {
@@ -1943,15 +2104,14 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => {
         const onKey = (e) => {
-          if (e.key === 'Escape') {
+          if (shouldDismissPanel(e)) {
             onClose();
             if (anchorEl && typeof anchorEl.focus === 'function') anchorEl.focus();
           }
         };
         const onPointerDown = (e) => {
           const target = e.target;
-          if (anchorEl && anchorEl.contains(target)) return;
-          if (panelRef.current && panelRef.current.contains(target)) return;
+          if (isPanelTarget(target, anchorEl, panelRef.current)) return;
           onClose();
         };
         document.addEventListener('keydown', onKey);
@@ -2045,7 +2205,7 @@ window.__ModuleLoader__.load({
                       onClose();
                       if (anchorEl && typeof anchorEl.focus === 'function') anchorEl.focus();
                     },
-                  }, '×')
+                  }, quotaIcon('Close', 14))
                 : null,
             ),
           ),
@@ -2078,9 +2238,7 @@ window.__ModuleLoader__.load({
             ? h('div', {
                 className: `dqs-auto-event ${snapshot.autoRedeemEvent.ok ? 'dqs-tier-low' : 'dqs-tier-high'}`,
               },
-                snapshot.autoRedeemEvent.ok
-                  ? `✓ ${snapshot.autoRedeemEvent.message}`
-                  : `⚠ ${snapshot.autoRedeemEvent.message}`,
+                quotaCaption(snapshot.autoRedeemEvent.ok ? 'Check' : 'WarningTriangle', snapshot.autoRedeemEvent.message),
               )
             : null,
 
@@ -2322,6 +2480,7 @@ window.__ModuleLoader__.load({
                 ['5h', t('pop.cycle5h')],
                 ['7d', t('pop.cycle7d')],
                 ['month', t('pop.cycleMonth')],
+                ['custom', t('an.rangeCustom')],
               ].map(([id, lbl]) =>
                 h('button', {
                   key: id,
@@ -2335,6 +2494,7 @@ window.__ModuleLoader__.load({
               ),
               cycleState.loading ? h('span', { className: 'dqs-cycle-loading' }, t('pop.cycleLoading')) : null,
             ),
+            cycleTab === 'custom' && h(DateRow, { dates: cycleDates, t }),
             cycleState.error
               ? h('div', { className: 'dqs-cycle-empty dqs-tier-high' }, cycleState.error)
               : (() => {
@@ -2385,7 +2545,7 @@ window.__ModuleLoader__.load({
                 }, label),
               ),
             ),
-            h('select', {
+            h(MenuField, {
               className: 'dqs-pop-select',
               value: state.manualPeekAdapterId,
               'aria-label': t('sec.routingMode'),
@@ -2402,7 +2562,7 @@ window.__ModuleLoader__.load({
             },
               h('option', { value: '' }, defaultSelectLabel),
               state.adapters.map((a) =>
-                h('option', { key: a.id, value: a.id }, `${adapterLabel(a)}${a.hasCredential ? ' ●' : ''}`),
+                h('option', { key: a.id, value: a.id }, `${adapterLabel(a)}${a.hasCredential ? (zhFlag ? '（已配置凭据）' : ' (credentials set)') : ''}`),
               ),
             ),
             h('button', {
@@ -2410,7 +2570,7 @@ window.__ModuleLoader__.load({
               className: 'dqs-pop-refresh',
               disabled: loading,
               onClick: onRefresh,
-            }, loading ? t('pop.refreshing') : `↻ ${t('pop.refresh')}`),
+            }, loading ? t('pop.refreshing') : quotaCaption('Refresh', t('pop.refresh'))),
           ),
 
           h('div', { className: 'dqs-pop-footer' },
@@ -2766,6 +2926,42 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function localToday() {
+      const now = new Date();
+      return `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
+    }
+
+    function useDates() {
+      const [from, setFrom] = React.useState(localToday);
+      const [until, setUntil] = React.useState('');
+      const today = localToday();
+      const valid = !!from && from <= today && (!until || (until >= from && until <= today));
+      const range = valid ? `dates:${from}:${until || from}` : '';
+      return { today, from, setFrom, until, setUntil, valid, range };
+    }
+
+    function DateRow({ dates, t }) {
+      const { today, from, setFrom, until, setUntil, valid } = dates;
+      return h('div', { className: 'dqs-dates' },
+        h('label', null, t('an.from'), h('input', {
+          type: 'date', value: from, max: today, required: true, 'data-dqs-from': '',
+          onChange: (e) => {
+            const value = e.currentTarget.value;
+            setFrom(value);
+            if (until && value > until) setUntil('');
+          },
+        })),
+        h('label', null, t('an.to'), h('input', {
+          type: 'date', value: until, min: from, max: today, 'data-dqs-until': '',
+          onChange: (e) => setUntil(e.currentTarget.value),
+        })),
+        until
+          ? h('button', { type: 'button', className: 'dqs-mini-btn', onClick: () => setUntil('') }, t('an.singleDay'))
+          : h('span', null, t('an.singleDay')),
+        !valid ? h('span', { role: 'alert' }, t('an.invalidDates')) : null,
+      );
+    }
+
     function AnalyticsPopover({ anchorEl, initialView, initialScope, initialRange, sessionId, cwd, store, t, onClose }) {
       const panelRef = React.useRef(null);
       const zhFlag = isZhLocale(t);
@@ -2773,6 +2969,8 @@ window.__ModuleLoader__.load({
       const [view, setView] = React.useState(initialView || 'speed');
       const [scope, setScope] = React.useState(initialScope || 'all');
       const [range, setRange] = React.useState(initialRange || 'recent');
+      const dates = useDates();
+      const queryRange = range === 'custom' ? dates.range : range;
       const [month, setMonth] = React.useState(currentMonthStr);
       const [speedChartMode, setSpeedChartMode] = React.useState((initialRange || 'recent') === 'month' ? 'calendar' : 'trend');
       const [hoveredBar, setHoveredBar] = React.useState(null); // { item, rect }
@@ -2795,7 +2993,11 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         setExcludedModels(new Set());
         setHoveredBar(null);
-      }, [scope, range, month, sessionId]);
+      }, [scope, queryRange, month, sessionId]);
+
+      React.useEffect(() => {
+        if (range === 'custom' && dates.from) setMonth(dates.from.slice(0, 7));
+      }, [range, dates.from]);
 
       const selectedModelList = React.useMemo(() => {
         if (!data || !Array.isArray(data.availableModels) || excludedModels.size === 0) return [];
@@ -2807,11 +3009,18 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => {
         let cancelled = false;
+        if (!queryRange) {
+          setData(null);
+          setLoading(false);
+          setError(t('an.invalidDates'));
+          return;
+        }
+        setData((prev) => prev?.range === queryRange ? prev : null);
         setLoading(true);
         setError('');
         void store.fetchAnalytics({
           scope,
-          range,
+          range: queryRange,
           sessionId,
           cwd,
           month,
@@ -2829,7 +3038,7 @@ window.__ModuleLoader__.load({
           }
         });
         return () => { cancelled = true; };
-      }, [store, scope, range, sessionId, cwd, month, selectedModelsKey, reloadNonce, t]);
+      }, [store, scope, queryRange, sessionId, cwd, month, selectedModelsKey, reloadNonce, t]);
 
       React.useEffect(() => {
         if (panelRef.current && typeof panelRef.current.focus === 'function') {
@@ -2841,15 +3050,14 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => {
         const onKey = (e) => {
-          if (e.key === 'Escape') {
+          if (shouldDismissPanel(e)) {
             onClose();
             if (anchorEl && typeof anchorEl.focus === 'function') anchorEl.focus();
           }
         };
         const onPointerDown = (e) => {
           const target = e.target;
-          if (anchorEl && anchorEl.contains(target)) return;
-          if (panelRef.current && panelRef.current.contains(target)) return;
+          if (isPanelTarget(target, anchorEl, panelRef.current)) return;
           onClose();
         };
         document.addEventListener('keydown', onKey);
@@ -3072,9 +3280,9 @@ window.__ModuleLoader__.load({
           h('div', { className: 'dqs-an-header' },
             h('div', { className: 'dqs-an-views', role: 'tablist' },
               [
-                ['speed', '⚡', t('an.tabSpeed')],
-                ['tokens', '📊', t('an.tabTokens')],
-                ['tools', '🔧', t('an.tabTools')],
+                ['speed', 'Gauge', t('an.tabSpeed')],
+                ['tokens', 'Data', t('an.tabTokens')],
+                ['tools', 'Wrench', t('an.tabTools')],
               ].map(([id, icon, lbl]) =>
                 h('button', {
                   key: id,
@@ -3084,7 +3292,7 @@ window.__ModuleLoader__.load({
                   className: 'dqs-an-view-btn',
                   'data-active': view === id ? 'true' : 'false',
                   onClick: () => setView(id),
-                }, `${icon} ${lbl}`),
+                }, quotaCaption(icon, lbl)),
               ),
             ),
             h('div', { className: 'dqs-an-filters' },
@@ -3115,6 +3323,7 @@ window.__ModuleLoader__.load({
                   ['30d', t('an.range30d')],
                   ['month', t('an.rangeMonth')],
                   ['all', t('an.rangeAll')],
+                  ['custom', t('an.rangeCustom')],
                 ].map(([rg, lbl]) =>
                   h('button', {
                     key: rg,
@@ -3124,8 +3333,9 @@ window.__ModuleLoader__.load({
                     'data-active': range === rg ? 'true' : 'false',
                     onClick: () => {
                       setRange(rg);
+                      if (range === 'custom' && rg !== 'custom') setMonth(currentMonthStr());
                       if (rg === 'month') setSpeedChartMode('calendar');
-                      else if (rg === 'recent' || rg === 'today' || rg === '7d' || rg === '30d') setSpeedChartMode('trend');
+                      else if (rg === 'recent' || rg === 'today' || rg === '7d' || rg === '30d' || rg === 'custom') setSpeedChartMode('trend');
                     },
                   }, lbl),
                 ),
@@ -3138,9 +3348,11 @@ window.__ModuleLoader__.load({
                   onClose();
                   if (anchorEl && typeof anchorEl.focus === 'function') anchorEl.focus();
                 },
-              }, '×'),
+              }, quotaIcon('Close', 14)),
             ),
           ),
+
+          range === 'custom' && h(DateRow, { dates, t }),
 
           // Model Filter Pills Row (for Speed & Token views)
           view !== 'tools' && availableModels.length > 0
@@ -3311,9 +3523,9 @@ window.__ModuleLoader__.load({
                         ),
                         speedChartMode === 'calendar'
                           ? h('div', { className: 'dqs-month-nav' },
-                              h('button', { type: 'button', className: 'dqs-mini-btn', 'aria-label': zhFlag ? '上个月' : 'Previous month', onClick: () => setMonth((m) => shiftMonth(m, -1)) }, '‹'),
+                              h('button', { type: 'button', className: 'dqs-mini-btn', 'aria-label': zhFlag ? '上个月' : 'Previous month', onClick: () => setMonth((m) => shiftMonth(m, -1)) }, quotaIcon('ChevronLeft')),
                               h('span', { className: 'dqs-month-lbl' }, monthTitle),
-                              h('button', { type: 'button', className: 'dqs-mini-btn', 'aria-label': zhFlag ? '下个月' : 'Next month', onClick: () => setMonth((m) => shiftMonth(m, 1)) }, '›'),
+                              h('button', { type: 'button', className: 'dqs-mini-btn', 'aria-label': zhFlag ? '下个月' : 'Next month', onClick: () => setMonth((m) => shiftMonth(m, 1)) }, quotaIcon('ChevronRight')),
                             )
                           : (summary.spanStartTs
                               ? h('span', { className: 'dqs-muted dqs-span-lbl' }, formatTimeSpanRange(summary.spanStartTs, summary.spanEndTs))
@@ -3470,7 +3682,7 @@ window.__ModuleLoader__.load({
     }
 
     /* =========================================================================
-     * 4. Quick Settings Gear Popover (right above ⚙ on bottom dock)
+     * 4. Quick Settings Gear Popover (right above settings on bottom dock)
      * ======================================================================= */
     function QuickGearPopover({ anchorEl, store, state, t, onClose }) {
       const panelRef = React.useRef(null);
@@ -3487,15 +3699,14 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => {
         const onKey = (e) => {
-          if (e.key === 'Escape') {
+          if (shouldDismissPanel(e)) {
             onClose();
             if (anchorEl && typeof anchorEl.focus === 'function') anchorEl.focus();
           }
         };
         const onPointerDown = (e) => {
           const target = e.target;
-          if (anchorEl && anchorEl.contains(target)) return;
-          if (panelRef.current && panelRef.current.contains(target)) return;
+          if (isPanelTarget(target, anchorEl, panelRef.current)) return;
           onClose();
         };
         document.addEventListener('keydown', onKey);
@@ -3526,13 +3737,13 @@ window.__ModuleLoader__.load({
           style,
         },
           h('div', { className: 'dqs-pop-head' },
-            h('div', { className: 'dqs-pop-title' }, `⚙ ${t('an.gearTitle')}`),
+            h('div', { className: 'dqs-pop-title' }, quotaCaption('Settings', t('an.gearTitle'))),
             h('button', {
               type: 'button',
               className: 'dqs-pop-close',
               'aria-label': t('pop.close'),
               onClick: onClose,
-            }, '×'),
+            }, quotaIcon('Close', 14)),
           ),
           h('div', { className: 'dqs-gear-list' },
             ['speed', 'ttft', 'session', 'cache', 'counts', 'durations', 'today', 'total', 'tools'].map((k) =>
@@ -3542,7 +3753,7 @@ window.__ModuleLoader__.load({
                   checked: Boolean(items[k]),
                   onChange: (e) => toggleItem(k, e.currentTarget.checked),
                 }),
-                h('span', null, t(`item.${k}`)),
+                quotaIcon(metricIcons[k]), h('span', null, t(`item.${k}`)),
               ),
             ),
             h('div', { className: 'dqs-gear-sep' }),
@@ -3553,6 +3764,14 @@ window.__ModuleLoader__.load({
                 onChange: (e) => { void store.updateSettings({ turnRateLineEnabled: e.currentTarget.checked }); },
               }),
               h('span', null, t('sec.turnRateLine')),
+            ),
+            h('label', { className: 'dqs-gear-item' },
+              h('input', {
+                type: 'checkbox',
+                checked: settings.turnRateCompact === true,
+                onChange: (e) => { void store.updateSettings({ turnRateCompact: e.currentTarget.checked }); },
+              }),
+              h('span', null, t('sec.turnRateCompact')),
             ),
             h('label', { className: 'dqs-gear-item' },
               h('input', {
@@ -3634,6 +3853,8 @@ window.__ModuleLoader__.load({
       const settings = state.settings;
       const items = settings.dockItems || DEFAULT_DOCK_ITEMS;
 
+      const display = React.useMemo(() => store.dockDisplay ?? createDockDisplay(), [store]);
+      const { gear } = React.useSyncExternalStore(display.subscribe, display.getSnapshot, display.getSnapshot);
       const settledNodes = useChat((s) => s?.legacy?.nodes);
       const usage = useProjection('tokenUsage');
       const projectedStats = useProjection('sessionStats');
@@ -3769,90 +3990,48 @@ window.__ModuleLoader__.load({
           );
         }
       } else if (showStats) {
-        // 1. Speed + TTFT compact pill (supports Latest single-step vs Session average; tooltip shows both!)
-        const showSpd = items.speed && liveTps != null;
-        const showTtft = items.ttft && ttftAvgMs != null;
-        if (showSpd || showTtft) {
-          const tier = showSpd ? tierForTps(liveTps) : 'neutral';
-          const tipParts = [];
-          if (liveEstimate != null) {
-            tipParts.push(`${t('speed.live')} ≈${formatTps(liveEstimate)} tok/s`);
-          } else if (liveSpeed && liveSpeed.live) {
-            tipParts.push(liveSpeed.stalled
-              ? t('speed.stalled')
-              : (liveSpeed.phase === 'thinking' ? t('speed.thinking') : (liveSpeed.phase === 'tool' ? t('speed.tool') : t('speed.waiting'))));
-          }
-          if (latestStepTps != null) tipParts.push(`${t('speed.latest')} ${formatTps(latestStepTps)} tok/s`);
-          if (sessionAvgTps != null) tipParts.push(`${t('speed.average')} ${formatTps(sessionAvgTps)} tok/s`);
-          if (showTtft) tipParts.push(`${t('dock.ttftPrefix')} ${formatDuration(ttftAvgMs)}`);
-          pillNodes.push(
-            h('button', {
-              key: 'speed',
-              type: 'button',
-              className: 'dqs-dock-btn',
-              title: `${tipParts.join(' · ')} — ${t('dock.speedTip')}`,
-              'aria-expanded': activeModal?.kind === 'analytics' && activeModal.view === 'speed' ? 'true' : 'false',
-              onClick: (e) => toggleAnalytics('speed', 'recent', 'recent', e),
-            },
-              showSpd ? h('span', { className: `dqs-tier-${tier} dqs-strong${liveEstimate != null ? ' dqs-live' : ''}` }, `⚡${liveEstimate != null ? '≈' : ''}${formatTpsInt(liveTps)}t/s`) : null,
-              showSpd && showTtft ? h('span', { className: 'dqs-dock-dot', 'aria-hidden': 'true' }, '·') : null,
-              showTtft ? h('span', { className: 'dqs-muted' }, `${t('dock.ttftPrefix')}${formatCompactDuration(ttftAvgMs)}`) : null,
-            ),
-          );
+        // One target per toggle; missing readings do not suppress their neighbours.
+        const addMetric = (key, value, detail, view, className = '') => {
+          if (!items[key]) return;
+          const label = `${t(`item.${key}`)} · ${detail}`;
+          const Tooltip = quotaPrimitives?.Tooltip;
+          const button = h('button', {
+            key, type: 'button', className: 'dqs-dock-btn', 'data-dqs-metric': key,
+            'aria-label': label, title: Tooltip ? undefined : label,
+            'aria-expanded': activeModal?.kind === 'analytics' && activeModal.anchor?.dataset?.dqsMetric === key,
+            onClick: e => view === 'speed'
+              ? toggleAnalytics(view, 'recent', 'recent', e)
+              : toggleAnalytics(view, 'session', 'all', e),
+          }, quotaIcon(metricIcons[key], 14), h('span', { className }, value));
+          pillNodes.push(Tooltip ? h(Tooltip, { key, label, side: 'top', delayMs: 350, portal: true }, button) : button);
+        };
+        if (sessTurns || sessSteps) {
+          const text = zhFlag ? `${sessTurns}轮 ${sessSteps}步` : `${sessTurns} turns ${sessSteps} steps`;
+          addMetric('counts', text, text, 'tools');
         }
-
-        // 2. Session Input/Output Tokens + Cache hit compact pill (preserves dsh-statusbar-config input/output/cache)
-        const showSessTok = items.session && (sessTokens > 0 || sessSteps > 0);
-        const showCache = items.cache && cachePct != null;
-        if (showSessTok || showCache) {
-          const inCompact = formatTokens(billedIn, false);
-          const outCompact = formatTokens(outTok, false);
-          const tipParts = [];
-          if (showSessTok) tipParts.push(zhFlag ? `输入 ${inCompact} · 输出 ${outCompact}` : `In ${inCompact} · Out ${outCompact}`);
-          if (showCache) tipParts.push(`${t('dock.cachePrefix')} ${cachePct}%`);
-          pillNodes.push(
-            h('button', {
-              key: 'session',
-              type: 'button',
-              className: 'dqs-dock-btn',
-              title: `${tipParts.join(' · ')} — ${t('dock.sessionTip')}`,
-              'aria-expanded': activeModal?.kind === 'analytics' && activeModal.view === 'tokens' && activeModal.scope === 'session' ? 'true' : 'false',
-              onClick: (e) => toggleAnalytics('tokens', 'session', 'all', e),
-            },
-              h('span', { className: 'dqs-dock-icon', 'aria-hidden': 'true' }, '💬'),
-              showSessTok ? h('span', { className: 'dqs-strong' }, `${inCompact}/${outCompact}`) : null,
-              showSessTok && showCache ? h('span', { className: 'dqs-dock-dot', 'aria-hidden': 'true' }, '·') : null,
-              showCache ? h('span', { className: 'dqs-muted' }, zhFlag ? `缓${cachePct}%` : `${cachePct}%`) : null,
-            ),
-          );
+        if (liveTps != null) {
+          const detail = [];
+          if (liveEstimate != null) detail.push(`${t('speed.live')} ≈${formatTps(liveEstimate)} tok/s`);
+          else if (liveSpeed?.live) detail.push(t(liveSpeed.stalled ? 'speed.stalled'
+            : liveSpeed.phase === 'thinking' ? 'speed.thinking' : liveSpeed.phase === 'tool' ? 'speed.tool' : 'speed.waiting'));
+          if (latestStepTps != null) detail.push(`${t('speed.latest')} ${formatTps(latestStepTps)} tok/s`);
+          if (sessionAvgTps != null) detail.push(`${t('speed.average')} ${formatTps(sessionAvgTps)} tok/s`);
+          addMetric('speed', `${liveEstimate != null ? '≈' : ''}${formatTpsInt(liveTps)} tok/s`,
+            detail.join(' · '), 'speed', `dqs-tier-${tierForTps(liveTps)}${liveEstimate != null ? ' dqs-live' : ''}`);
         }
-
-        // 3. Turns/Steps + LLM/Tool duration compact pill (preserves dsh-statusbar-config turns/steps/llm/tool)
-        const showCounts = items.counts && (sessTurns > 0 || sessSteps > 0);
-        const showDur = items.durations && (llmMs > 0 || toolMs > 0);
-        if (showCounts || showDur) {
-          const countText = zhFlag ? `${sessTurns}轮${sessSteps}步` : `${sessTurns}t/${sessSteps}s`;
-          const durText = llmMs > 0 && toolMs > 0
-            ? `${formatCompactDuration(llmMs)}/${formatCompactDuration(toolMs)}`
-            : (llmMs > 0 ? formatCompactDuration(llmMs) : formatCompactDuration(toolMs));
-          const tipParts = [];
-          if (showCounts) tipParts.push(zhFlag ? `${sessTurns} 轮 · ${sessSteps} 步` : `${sessTurns} turns · ${sessSteps} steps`);
-          if (llmMs > 0) tipParts.push(`LLM ${formatDuration(llmMs)}`);
-          if (toolMs > 0) tipParts.push(zhFlag ? `工具调用 ${formatDuration(toolMs)}` : `Tools ${formatDuration(toolMs)}`);
-          pillNodes.push(
-            h('button', {
-              key: 'activity',
-              type: 'button',
-              className: 'dqs-dock-btn',
-              title: `${tipParts.join(' | ')} — ${t('dock.activityTip')}`,
-              onClick: (e) => toggleAnalytics('tools', 'session', 'all', e),
-            },
-              h('span', { className: 'dqs-dock-icon', 'aria-hidden': 'true' }, '⏱'),
-              showCounts ? h('span', null, countText) : null,
-              showCounts && showDur ? h('span', { className: 'dqs-dock-dot', 'aria-hidden': 'true' }, '·') : null,
-              showDur ? h('span', { className: 'dqs-muted' }, durText) : null,
-            ),
-          );
+        if (ttftAvgMs != null) {
+          const value = formatDuration(ttftAvgMs);
+          addMetric('ttft', value, (zhFlag ? '平均 ' : 'Average ') + value, 'speed');
+        }
+        if (sessTokens || sessSteps) {
+          addMetric('session', `${formatTokens(billedIn)}/${formatTokens(outTok)} tok`,
+            zhFlag ? `输入 ${billedIn}，输出 ${outTok}` : `In ${billedIn}, out ${outTok}`, 'tokens');
+        }
+        if (cachePct != null) addMetric('cache', `${cachePct}%`, `${cachePct}%`, 'tokens');
+        if (llmMs > 0 || toolMs > 0) {
+          const llm = formatCompactDuration(llmMs) || '—';
+          const tool = formatCompactDuration(toolMs) || '—';
+          addMetric('durations', `${llm}/${tool}`, zhFlag ? `模型 ${llm}，工具 ${tool}` : `LLM ${llm}, tools ${tool}`, 'tools');
         }
 
         // 4. Today total tokens (ZCode style)
@@ -3865,7 +4044,7 @@ window.__ModuleLoader__.load({
               title: t('dock.todayTip'),
               onClick: (e) => toggleAnalytics('tokens', 'all', 'today', e),
             },
-              h('span', { className: 'dqs-dock-icon', 'aria-hidden': 'true' }, '📅'),
+              h('span', { className: 'dqs-dock-icon', 'aria-hidden': 'true' }, quotaIcon('Calendar')),
               h('span', { className: 'dqs-muted' }, t('dock.todayTag')),
               h('span', { className: 'dqs-strong' }, formatTokens(todayTokens, zhFlag)),
             ),
@@ -3882,7 +4061,7 @@ window.__ModuleLoader__.load({
               title: t('dock.totalTip'),
               onClick: (e) => toggleAnalytics('tokens', 'all', 'all', e),
             },
-              h('span', { className: 'dqs-dock-icon', 'aria-hidden': 'true' }, '📁'),
+              h('span', { className: 'dqs-dock-icon', 'aria-hidden': 'true' }, quotaIcon('FolderOpen')),
               h('span', { className: 'dqs-strong' }, formatTokens(allTokens, zhFlag)),
               allSessions > 0 ? h('span', { className: 'dqs-muted' }, `${allSessions}${t('dock.sessSuffix')}`) : null,
             ),
@@ -3900,7 +4079,7 @@ window.__ModuleLoader__.load({
               'aria-expanded': activeModal?.kind === 'analytics' && activeModal.view === 'tools' ? 'true' : 'false',
               onClick: (e) => toggleAnalytics('tools', 'session', 'all', e),
             },
-              h('span', { className: 'dqs-dock-icon', 'aria-hidden': 'true' }, '🔧'),
+              h('span', { className: 'dqs-dock-icon', 'aria-hidden': 'true' }, quotaIcon('Wrench')),
               h('span', { className: 'dqs-strong' }, String(toolCalls)),
               toolErrors > 0 ? h('span', { className: 'dqs-tier-high' }, `⊘${toolErrors}`) : null,
             ),
@@ -3908,28 +4087,23 @@ window.__ModuleLoader__.load({
         }
       }
 
-      if (!showDockChip && pillNodes.length === 0 && !showStats) return null;
+      if (!showDockChip && pillNodes.length === 0 && !(showStats && gear)) return null;
 
       return h(Fragment, null,
-        h('div', { className: 'dqs-dock-wrap', 'data-dsh-quota-statusbar': 'true' },
+        h('div', { ref: display.setDock, className: 'dqs-dock-wrap', 'data-dsh-quota-statusbar': 'true' },
           showDockChip
             ? h(QuotaChip, { store, modelDirectories, sessionId, useProjection, t: tProp, placement: 'dock' })
             : null,
-          pillNodes.map((node, i) =>
-            h(Fragment, { key: node.key || i },
-              i > 0 ? h('span', { className: 'dqs-dock-sep', 'aria-hidden': 'true' }, '|') : null,
-              node,
-            ),
-          ),
+          pillNodes,
           showStats
-            ? h('button', {
+            ? gear && h('button', {
                 type: 'button',
                 className: 'dqs-dock-btn dqs-dock-gear',
                 title: t('dock.gearTip'),
                 'aria-label': t('an.gearTitle'),
                 'aria-expanded': activeModal?.kind === 'gear' ? 'true' : 'false',
                 onClick: toggleGear,
-              }, '⚙')
+              }, quotaIcon('Settings'))
             : null,
         ),
         activeModal?.kind === 'analytics' && activeModal.anchor?.isConnected
@@ -3945,7 +4119,7 @@ window.__ModuleLoader__.load({
               onClose: closeActiveModal,
             })
           : null,
-        activeModal?.kind === 'gear' && activeModal.anchor?.isConnected
+        gear && activeModal?.kind === 'gear' && activeModal.anchor?.isConnected
           ? h(QuickGearPopover, {
               anchorEl: activeModal.anchor,
               store,
@@ -3964,7 +4138,7 @@ window.__ModuleLoader__.load({
     /* =========================================================================
      * 5b. Per-Turn Answer Footer Rate & Cost Line (conversation.chat.turnTail)
      * ======================================================================= */
-    function TurnRateFooter({ store, turn: location, sessionId, useChat = noopHook, useProjection = noopHook, useSessions = noopHook, t: tProp, compact = false }) {
+    function TurnRateFooter({ store, turn: location, sessionId, useChat = noopHook, useProjection = noopHook, useSessions = noopHook, t: tProp }) {
       // DSH passes a TurnLocation; both the summary and settled nodes use its numeric turn.
       const turn = typeof location === 'object' ? location?.turn : location;
       const state = React.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
@@ -4046,7 +4220,9 @@ window.__ModuleLoader__.load({
       const metrics = { turn, modelName, avgTps, ttftMs, outTok, decodeMs, segments,
         peakTps, sessAvgTps, cumTokens, estCost, endTs, zhFlag };
       const footer = legacyTurnRate(metrics);
-      return compact ? compactTurnRate({ ...metrics, sessionId, footer, hostTurn }) : footer;
+      return settings.turnRateCompact === true
+        ? compactTurnRate({ ...metrics, sessionId, footer, hostTurn })
+        : footer;
     }
 
     function legacyTurnRate({ turn, modelName, avgTps, ttftMs, outTok, decodeMs, segments,
@@ -4078,18 +4254,17 @@ window.__ModuleLoader__.load({
       if (typeof estCost === 'number' && Number.isFinite(estCost) && estCost > 0) {
         parts.push(zhFlag ? `预估费用 ¥${estCost.toFixed(2)}` : `Est. ¥${estCost.toFixed(2)}`);
       }
-      if (endTs > 0) {
-        parts.push(`⏱ ${formatFullDateTimeSec(endTs, zhFlag)}`);
-      }
 
       return h('div', { className: 'dqs-turn-rate', 'data-dsh-turn-rate': String(turn) },
-        h('span', { className: `dqs-turn-bolt dqs-tier-${tierForTps(avgTps)}` }, '⚡'),
-        h('span', null, parts.join(' · ')),
+        h('span', { className: `dqs-turn-bolt dqs-tier-${tierForTps(avgTps)}` }, quotaIcon('Gauge')),
+        h('span', null, parts.join(' · '),
+          endTs > 0 ? h(Fragment, null, ' · ', quotaCaption('Clock', formatFullDateTimeSec(endTs, zhFlag))) : null,
+        ),
       );
     }
 
     function compactTurnRate({ turn, sessionId, footer, modelName, avgTps, ttftMs, outTok, decodeMs,
-      segments, peakTps, sessAvgTps, cumTokens, estCost, hostTurn, zhFlag }) {
+      segments, peakTps, sessAvgTps, cumTokens, estCost, endTs, hostTurn, zhFlag }) {
       const cost = Number.isFinite(estCost) && estCost > 0
         ? `${zhFlag ? '预估' : 'Est.'} ${estCost < 0.01 ? '<¥0.01' : `¥${estCost.toFixed(2)}`}` : '';
       const speed = value => Number.isFinite(value) ? `${formatTps(value)} tok/s` : '';
@@ -4103,8 +4278,9 @@ window.__ModuleLoader__.load({
         [zhFlag ? '峰值速度' : 'Peak speed', speed(peakTps)],
         [zhFlag ? '会话均速' : 'Session speed', speed(sessAvgTps)],
         [zhFlag ? '总计' : 'Total', cumTokens > 0 && `${formatTokens(cumTokens, zhFlag)} tok`],
+        [zhFlag ? '时间' : 'Time', endTs > 0 && formatFullDateTimeSec(endTs, zhFlag)],
       ];
-      if (cost && typeof hostTurn.isFallbackPrice === 'boolean') {
+      if (cost && typeof hostTurn?.isFallbackPrice === 'boolean') {
         rows.push([zhFlag ? '计价依据' : 'Pricing', hostTurn.isFallbackPrice
           ? (zhFlag ? '通用参考价' : 'Fallback rates') : (zhFlag ? '模型参考价' : 'Model rates')]);
       }
@@ -4205,6 +4381,52 @@ window.__ModuleLoader__.load({
       compact: '${tps} tok/s | ${model} | 5h left ${remain5h} · 7d left ${remain7d}',
       perf: 'TTFT ${ttft}s · ${tps} tok/s | Cache ${cache}% | In ${input} · Out ${output} | ${turns}t/${steps}s',
     };
+
+    function dockLayout(settings, gear, t) {
+      const labels = [];
+      if (!settings.enabled) return labels;
+      if (['dock', 'both'].includes(settings.chipPlacement)) labels.push(t('sec.quotaChip'));
+      if (settings.statusbarEnabled) {
+        const template = (settings.template || '').trim();
+        if (template) labels.push(template);
+        else for (const key of Object.keys(DEFAULT_DOCK_ITEMS)) {
+          if (settings.dockItems[key]) labels.push(t(`item.${key}`));
+        }
+        if (gear) labels.push(t('an.gearTitle'));
+      }
+      return labels;
+    }
+
+    function DockPreview({ display, settings, t }) {
+      const { dock, gear } = React.useSyncExternalStore(display.subscribe, display.getSnapshot, display.getSnapshot);
+      const [live, setLive] = React.useState(null);
+      React.useEffect(() => {
+        if (!dock) {
+          setLive(null);
+          return;
+        }
+        // Mirror only our own top-level controls, not popovers, IDs or click targets.
+        const read = () => {
+          const labels = Array.from(dock.children)
+            .filter(el => el.matches('.dqs-chip-dock,.dqs-dock-btn'))
+            .map(el => el.textContent.trim() || el.getAttribute('aria-label')).filter(Boolean);
+          setLive({ dock, labels });
+        };
+        const observer = new MutationObserver(read);
+        observer.observe(dock, { childList: true, subtree: true, characterData: true });
+        read();
+        return () => observer.disconnect();
+      }, [dock]);
+      const current = dock && live?.dock === dock;
+      const labels = current ? live.labels : dockLayout(settings, gear, t);
+      return h(Fragment, null,
+        h('label', { className: 'dqs-gear-item' },
+          h('input', { type: 'checkbox', checked: gear, onChange: e => display.setGear(e.currentTarget.checked) }),
+          t('sec.showGear')),
+        h('div', { className: 'dqs-dock-preview' },
+          h('div', { className: 'dqs-hint' }, t(current ? 'sec.livePreview' : 'sec.layoutPreview')),
+          h('div', { className: 'dqs-dock-wrap' }, labels.length ? labels.join('  |  ') : t('sec.emptyDock'))));
+    }
 
     function BundleConfigCard(props) {
       return props.view === 'summary' ? null : h(SettingsCard, props);
@@ -4359,7 +4581,7 @@ window.__ModuleLoader__.load({
           ),
           h('div', { className: 'dqs-field' },
             h('label', { className: 'dqs-field-label' }, zhFlag ? '适用额度窗口' : 'Eligible window'),
-            h('select', {
+            h(MenuField, {
               className: 'dqs-select',
               disabled: busy,
               value: scopeDraft,
@@ -4414,7 +4636,7 @@ window.__ModuleLoader__.load({
         pendingConfirm
           ? h('div', { className: 'dqs-auto-confirm', role: 'alertdialog' },
               h('div', { className: 'dqs-auto-confirm-title' },
-                zhFlag ? '⚠ 二次确认：即将开启/更新自动使用重置卡' : '⚠ Confirm auto-redeem rule',
+                quotaCaption('WarningTriangle', zhFlag ? '二次确认：即将开启/更新自动使用重置卡' : 'Confirm auto-redeem rule'),
               ),
               h('div', { className: 'dqs-hint' },
                 zhFlag
@@ -4467,7 +4689,11 @@ window.__ModuleLoader__.load({
                 : h(Fragment, null,
                     history.slice(0, 12).map((item) =>
                       h('div', { key: item.id, className: 'dqs-auto-hist-row' },
-                        h('span', { className: item.ok ? 'dqs-tier-low' : 'dqs-tier-high' }, item.ok ? '✓' : '✗'),
+                        h('span', {
+                          className: item.ok ? 'dqs-tier-low' : 'dqs-tier-high',
+                          role: 'img',
+                          'aria-label': item.ok ? (zhFlag ? '成功' : 'Success') : (zhFlag ? '失败' : 'Failed'),
+                        }, quotaIcon(item.ok ? 'Check' : 'Close')),
                         h('span', { className: 'dqs-muted' }, formatDateTime(item.ts)),
                         h('span', { className: 'dqs-trunc' }, `${item.adapterName} · ${item.windowLabel} (${item.remainingPercent ?? '—'}% ≤ ${item.thresholdRemainingPct ?? '—'}%)`),
                         // The provider's reason, so a failing loop can be diagnosed from the list itself
@@ -4813,7 +5039,7 @@ window.__ModuleLoader__.load({
                         h('span', { className: 'dqs-label' }, t('sec.chipPlacement')),
                         h('span', { className: 'dqs-hint' }, t('sec.chipPlacementHint')),
                       ),
-                      h('select', {
+                      h(MenuField, {
                         className: 'dqs-select',
                         'aria-label': t('sec.chipPlacement'),
                         value: settings.chipPlacement,
@@ -4910,6 +5136,23 @@ window.__ModuleLoader__.load({
 
                     h('div', { className: 'dqs-row' },
                       h('div', { className: 'dqs-copy' },
+                        h('span', { className: 'dqs-label' }, t('sec.turnRateCompact')),
+                        h('span', { className: 'dqs-hint' }, t('sec.turnRateCompactHint')),
+                      ),
+                      h('label', { className: 'dqs-toggle' },
+                        h('input', {
+                          type: 'checkbox',
+                          'aria-label': t('sec.turnRateCompact'),
+                          checked: settings.turnRateCompact === true,
+                          disabled: busy,
+                          onChange: (e) => { void savePatch({ turnRateCompact: e.currentTarget.checked }); },
+                        }),
+                        h('span', { className: 'dqs-switch', 'aria-hidden': 'true' }),
+                      ),
+                    ),
+
+                    h('div', { className: 'dqs-row' },
+                      h('div', { className: 'dqs-copy' },
                         h('span', { className: 'dqs-label' }, t('sec.replaceNative')),
                         h('span', { className: 'dqs-hint' }, t('sec.replaceNativeHint')),
                       ),
@@ -4947,6 +5190,7 @@ window.__ModuleLoader__.load({
                       h('div', { className: 'dqs-copy' },
                         h('span', { className: 'dqs-label' }, t('sec.dockItems')),
                         h('span', { className: 'dqs-hint' }, t('sec.dockItemsHint')),
+                        h(DockPreview, { display: store.dockDisplay, settings, t }),
                         h('div', { className: 'dqs-check-grid' },
                           ['speed', 'ttft', 'session', 'cache', 'counts', 'durations', 'today', 'total', 'tools'].map((k) =>
                             h('label', { key: k, className: 'dqs-gear-item' },
@@ -4956,7 +5200,7 @@ window.__ModuleLoader__.load({
                                 disabled: busy,
                                 onChange: (e) => { void savePatch({ dockItems: { ...dockItems, [k]: e.currentTarget.checked } }); },
                               }),
-                              h('span', null, t(`item.${k}`)),
+                              quotaIcon(metricIcons[k]), h('span', null, t(`item.${k}`)),
                             ),
                           ),
                         ),
@@ -5021,7 +5265,7 @@ window.__ModuleLoader__.load({
                       h('div', { className: 'dqs-copy' },
                         h('span', { className: 'dqs-label' }, t('sec.refreshInterval')),
                       ),
-                      h('select', {
+                      h(MenuField, {
                         className: 'dqs-select',
                         'aria-label': t('sec.refreshInterval'),
                         value: String(settings.refreshIntervalSec),
@@ -5184,7 +5428,7 @@ window.__ModuleLoader__.load({
                           h('div', { className: 'dqs-copy' },
                             h('span', { className: 'dqs-label' }, t('sec.pinnedAdapter')),
                           ),
-                          h('select', {
+                          h(MenuField, {
                             className: 'dqs-select',
                             'aria-label': t('sec.pinnedAdapter'),
                             value: settings.pinnedAdapterId || '',
@@ -5200,8 +5444,8 @@ window.__ModuleLoader__.load({
                     h('div', { className: 'dqs-dsh-sync-banner' },
                       h('div', { className: 'dqs-dsh-sync-title' },
                         zhFlag
-                          ? `✓ 已全量对接 DSH「设置 → 模型」（支持全部 ${state.thirdPartyCatalogCount} 个内置第三方提供商 + 4 种自定义模型 API 协议）`
-                          : `✓ Synced with DSH Settings → Models (all ${state.thirdPartyCatalogCount} built-in third-party providers + all 4 custom API protocols)`,
+                          ? quotaCaption('Check', `已全量对接 DSH「设置 → 模型」（支持全部 ${state.thirdPartyCatalogCount} 个内置第三方提供商 + 4 种自定义模型 API 协议）`)
+                          : quotaCaption('Check', `Synced with DSH Settings → Models (all ${state.thirdPartyCatalogCount} built-in third-party providers + all 4 custom API protocols)`),
                       ),
                       h('div', { className: 'dqs-hint' },
                         zhFlag
@@ -5289,10 +5533,10 @@ window.__ModuleLoader__.load({
                             ? h(Fragment, null,
                                 h('div', { className: 'dqs-test-out', 'data-ok': (testSnap.status === 'ok' || testSnap.status === 'telemetry') ? 'true' : 'false' },
                                   testSnap.status === 'ok'
-                                    ? `✓ ${formatPlanHeadline(testSnap)} — ${formatCompactQuota(testSnap, settings.quotaDisplayMode, zhFlag) || 'OK'}`
+                                    ? quotaCaption('Check', `${formatPlanHeadline(testSnap)} — ${formatCompactQuota(testSnap, settings.quotaDisplayMode, zhFlag) || 'OK'}`)
                                     : testSnap.status === 'telemetry'
-                                      ? `✓ ${formatPlanHeadline(testSnap)} — ${zhFlag ? '已连接（无公开余额接口，展示本机 DSH 实时用量）' : 'Connected (local DSH telemetry)'}`
-                                      : `⚠ [${testSnap.status}] ${zhFlag ? (testSnap.statusMessage || '') : (testSnap.statusMessageEn || testSnap.statusMessage || '')}`,
+                                      ? quotaCaption('Check', `${formatPlanHeadline(testSnap)} — ${zhFlag ? '已连接（无公开余额接口，展示本机 DSH 实时用量）' : 'Connected (local DSH telemetry)'}`)
+                                      : quotaCaption('WarningTriangle', `[${testSnap.status}] ${zhFlag ? (testSnap.statusMessage || '') : (testSnap.statusMessageEn || testSnap.statusMessage || '')}`),
                                 ),
                                 testSnap.issueReport ? h(IssueReportRow, { report: testSnap.issueReport, store, t }) : null,
                               )
@@ -5427,7 +5671,7 @@ window.__ModuleLoader__.load({
                                 'aria-expanded': showAllExtensible ? 'true' : 'false',
                                 onClick: () => setShowAllExtensible((v) => !v),
                               },
-                                `${showAllExtensible ? '▾' : '▸'} `,
+                                quotaIcon(showAllExtensible ? 'ChevronDown' : 'ChevronRight'), ' ',
                                 zhFlag
                                   ? `其他内置可扩展供应商（${extensibleAdapters.length} 个未在 DSH 配置，按需展开）`
                                   : `Other built-in extensible providers (${extensibleAdapters.length} unconfigured)`,
@@ -5504,14 +5748,14 @@ window.__ModuleLoader__.load({
                             className: 'dqs-mini-btn',
                             disabled: busy,
                             onClick: () => setCustomForm((prev) => ({ ...prev, ...p.patch })),
-                          }, `+ ${p.label}`),
+                          }, quotaCaption('Plus', p.label)),
                         ),
                       ),
 
                       h('div', { className: 'dqs-form-grid' },
                         h('div', { className: 'dqs-field' },
                           h('label', { className: 'dqs-field-label' }, zhFlag ? '网关协议类型' : 'Gateway protocol'),
-                          h('select', {
+                          h(MenuField, {
                             className: 'dqs-select',
                             'aria-label': zhFlag ? '网关协议类型' : 'Gateway protocol',
                             value: customForm.protocol,
@@ -5587,7 +5831,7 @@ window.__ModuleLoader__.load({
                               h('div', { className: 'dqs-field' },
                                 h('label', { className: 'dqs-field-label' }, zhFlag ? '数据类型 / 方法' : 'Kind / Method'),
                                 h('div', { className: 'dqs-inline' },
-                                  h('select', {
+                                  h(MenuField, {
                                     className: 'dqs-select',
                                     'aria-label': zhFlag ? '数据类型' : 'Kind',
                                     value: customForm.kind,
@@ -5596,7 +5840,7 @@ window.__ModuleLoader__.load({
                                     h('option', { value: 'plan' }, zhFlag ? '套餐窗口' : 'Plan'),
                                     h('option', { value: 'balance' }, zhFlag ? '余额型' : 'Balance'),
                                   ),
-                                  h('select', {
+                                  h(MenuField, {
                                     className: 'dqs-select dqs-select-sm',
                                     'aria-label': 'HTTP method',
                                     value: customForm.method,
@@ -5890,6 +6134,10 @@ window.__ModuleLoader__.load({
   background:var(--dsw-alias-bg-layer-3,transparent);
 }
 .dqs-cycle-tabs{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+.dqs-dates{display:flex;flex:1 0 100%;align-items:center;flex-wrap:wrap;gap:6px 9px;font-size:12px;color:var(--dsw-alias-label-secondary);margin:6px 0}
+.dqs-dates label{display:inline-flex;align-items:center;gap:5px}
+.dqs-dates input{background:transparent;border:1px solid var(--dsw-alias-border-l2);border-radius:6px;color:inherit;font:inherit;padding:3px 5px;max-width:135px}
+.dqs-dates [role=alert]{color:var(--dsw-alias-state-error-primary)}
 .dqs-cycle-tab{
   appearance:none;border:1px solid transparent;border-radius:6px;background:transparent;
   color:var(--dsw-alias-label-tertiary);font:inherit;font-size:11px;padding:2px 8px;cursor:pointer;
@@ -6066,6 +6314,7 @@ window.__ModuleLoader__.load({
 .dqs-pop-note{opacity:.92}
 
 /* Uncluttered, clickable Dock Statusbar */
+.dqs-dock-preview{margin:5px 0;padding:8px 10px;border-radius:8px;overflow-wrap:anywhere;background:var(--dsw-alias-interactive-bg-hover)}
 .dqs-dock-wrap{
   display:inline-flex;align-items:center;flex-wrap:wrap;justify-content:center;
   gap:2px 3px;min-width:0;max-width:100%;
@@ -6086,12 +6335,17 @@ window.__ModuleLoader__.load({
 .dqs-dock-text{
   display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
 }
+.dqs-icon{display:inline-block;vertical-align:-.16em;flex:none;pointer-events:none}
 .dqs-dock-icon{font-size:11px;opacity:.85}
 .dqs-dock-dot{opacity:.55;margin:0 1px}
 .dqs-live{animation:dqs-live-pulse 1.2s ease-in-out infinite}
 @keyframes dqs-live-pulse{0%,100%{opacity:1}50%{opacity:.6}}
 @media (prefers-reduced-motion: reduce){.dqs-live{animation:none}}
-.dqs-dock-sep{color:var(--dsw-alias-separator-primary);margin:0 1px;user-select:none;opacity:.65}
+/* Only collapse the dock for the composer whose voice controls are expanded. */
+[data-composer-card]:has([data-voice-activity]:not([data-voice-activity="idle"])) ~ [data-composer-dock] .dqs-dock-wrap{display:none}
+.dqs-dock-wrap .dqs-dock-btn{gap:4px;padding-inline:4px}
+.dqs-dock-wrap .dqs-chip-dock{padding-inline:4px;font-size:inherit}
+.dqs-dock-wrap{column-gap:4px;font-size:calc(var(--dsh-content-font-size-secondary,13px) - 1px);line-height:calc(20px + var(--dsh-content-font-delta-secondary,0px))}
 .dqs-dock-gear{padding:1px 4px;font-size:12px}
 
 /* Interactive Analytics Dashboard Popover */
@@ -6111,6 +6365,7 @@ window.__ModuleLoader__.load({
   color:var(--dsw-alias-label-primary);
 }
 .dqs-an-filters{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.dqs-an-filters .dqs-seg{flex-wrap:wrap}
 .dqs-an-flabel{font-size:11.5px;color:var(--dsw-alias-label-tertiary)}
 .dqs-an-modelbar{
   display:flex;align-items:center;gap:8px;flex-wrap:wrap;
@@ -6290,6 +6545,15 @@ window.__ModuleLoader__.load({
 .dqs-input{width:100%}
 .dqs-select{min-width:130px;cursor:pointer}
 .dqs-select-sm{min-width:74px}
+.dqs-field-wrap{min-width:0;max-width:100%}
+.dqs-field-button{display:flex;align-items:center;justify-content:space-between;gap:6px;max-width:100%}
+.dqs-field-button.dqs-pop-select{max-width:195px}
+.dqs-field-button>span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.dqs-field-button::after{content:'';flex:none;width:5px;height:5px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:translateY(-1px) rotate(45deg)}
+.dqs-field-button:disabled{cursor:default;opacity:.55}
+/* DSH's Menu portal carries z-index:1100; keep the list above our 1200 popover
+   regardless of which stylesheet the host injects last. */
+.dqs-field-list{max-width:calc(100vw - 24px);z-index:1301 !important}
 .dqs-preset-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:8px}
 .dqs-var-chips{display:flex;flex-wrap:wrap;gap:5px;margin-top:8px}
 .dqs-var-chip{
@@ -6504,7 +6768,7 @@ window.__ModuleLoader__.load({
           id: 'quota-turn-rate',
           order: 10,
           locale: LOCALE_NS,
-          inject: () => ({ store, compact: true }),
+          inject: () => ({ store }),
         }, TurnRateFooter));
         ctx.slots.inject('conversation.chat.assistant-actions', () => ctx.slots.register({
           name: 'conversation.chat.assistant-actions', id: 'quota-turn-rate-seat', order: 30,
