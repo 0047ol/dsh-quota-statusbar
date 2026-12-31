@@ -30,6 +30,23 @@ export function localDayKey(ms) {
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
 }
 
+function parseDateRange(range) {
+  if (typeof range !== 'string' || !range.startsWith('dates:')) return null;
+  const match = /^dates:(\d{4}-\d{2}-\d{2}):(\d{4}-\d{2}-\d{2})$/.exec(range);
+  if (!match || match[1] > match[2]) throw new Error('Invalid date range');
+  const parseDay = (key) => {
+    const [year, month, day] = key.split('-').map(Number);
+    const date = new Date(year, month - 1, day);
+    if (localDayKey(date.getTime()) !== key) throw new Error('Invalid date range');
+    return date;
+  };
+  const start = parseDay(match[1]);
+  const end = parseDay(match[2]);
+  // Next local midnight, not a fixed 24-hour offset across DST transitions.
+  const until = new Date(end.getFullYear(), end.getMonth(), end.getDate() + 1);
+  return { from: start.getTime(), until: until.getTime() };
+}
+
 export function localMonthKey(ms) {
   const d = new Date(ms);
   if (Number.isNaN(d.getTime())) return '';
@@ -655,7 +672,9 @@ export class SessionAnalyticsService {
     });
 
     // 2. Time filter helper
+    const dates = parseDateRange(range);
     const inRange = (ts) => {
+      if (dates) return ts >= dates.from && ts < dates.until;
       if (hasExplicitSince) return ts >= explicitSince;
       if (range === 'today') return ts >= startOfToday.getTime();
       if (range === '7d') return ts >= startOf7d;
@@ -679,7 +698,7 @@ export class SessionAnalyticsService {
     rawTools.sort((a, b) => a.ts - b.ts);
 
     const modelFilterSet = Array.isArray(models) && models.length > 0 ? new Set(models) : null;
-    const isRecentSlice = !hasExplicitSince && (scope === 'recent' || range === 'recent' || range === '20t');
+    const isRecentSlice = !dates && !hasExplicitSince && (scope === 'recent' || range === 'recent' || range === '20t');
     const rawSteps = isRecentSlice ? allRangeSteps.slice(-120) : allRangeSteps;
     if (isRecentSlice) {
       rawTools = rawTools.slice(-160);
@@ -821,6 +840,7 @@ export class SessionAnalyticsService {
     for (const s of scopedSessions) {
       for (const st of s.steps) {
         if (st.ts < monthStartMs || st.ts >= monthEndMs) continue;
+        if (dates && !inRange(st.ts)) continue;
         if (modelFilterSet && !modelFilterSet.has(st.model)) continue;
         let d = calendarMap.get(st.day);
         if (!d) {
@@ -997,6 +1017,7 @@ export class SessionAnalyticsService {
     return {
       scope,
       range,
+      appliedDates: dates ? range : undefined,
       month: activeMonth,
       todayKey,
       availableModels,
