@@ -42,7 +42,7 @@ test('Client: generic display/selection port is present (key capsule, inline mod
     'function keyCaption(', 'function keyVisual(', 'function DockViewSwitch(', 'function dockView(',
     'function directSource(', 'function directOptions(', 'async function queryAccount(',
     'data-wallet-direct', 'data-dqs-view', 'dqs-inline-mode', 'const unitCount=',
-    "['amount','金额','percent'],['percent','剩余百分比','amount']", '胶囊显示',
+    "['amount','金额','percent'],['percent','百分比','amount']", '胶囊显示',
     'walletMode:\'passive\',explicitSource:\'1\'',
   ]) assert.ok(client.includes(marker), 'client missing: ' + marker);
   // Popover used/remaining/both secondary line only in both mode; old controls toggle removed.

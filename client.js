@@ -71,6 +71,7 @@ window.__ModuleLoader__.load({
       'chip.loading': '拉取额度…',
       'chip.noData': '暂无数据',
       'chip.unsynced': '远端未同步',
+      'wallet.stale': '旧缓存（非实时）',
       'chip.unconfigured': '待配置',
       'chip.stub': '可拓展',
       'chip.connected': '已连接',
@@ -356,6 +357,7 @@ window.__ModuleLoader__.load({
       'chip.loading': 'Loading quota…',
       'chip.noData': 'No data',
       'chip.unsynced': 'Unsynced',
+      'wallet.stale': 'Cached balance (not live)',
       'chip.unconfigured': 'Setup',
       'chip.stub': 'Extensible',
       'chip.connected': 'Connected',
@@ -2411,20 +2413,22 @@ window.__ModuleLoader__.load({
           rawSnapshot&&h(DockViewSwitch,{source:rawSnapshot,provider:provider||modelInfo?.provider,zh:zhFlag}),
           rawSnapshot?.walletNotice?.startsWith('direct')&&!loading&&h('div',{role:'status',className:'dqs-pop-note','data-wallet-result':''},directNoticeText(rawSnapshot.walletNotice,zhFlag)),
 
-          snapshot?.status === 'ok' && Array.isArray(snapshot.windows) && snapshot.windows.length > 0
+          snapshot?.status === 'ok' && snapshot.plan?.level!=='unlimited' && Array.isArray(snapshot.windows) && snapshot.windows.length > 0
             ? h('div', { className: 'dqs-pop-grid' },
                 snapshot.windows.map((w, windowIndex) => {
                   const label = zhFlag ? w.label : (w.labelEn || w.label);
-                  const tier = tierForUsedPercent(w.usedPercent);
+                  const tier = tierForUsedPercent(quotaRatio(w, true) ?? 0);
                   const cd = formatResetCountdown(w.resetsAt, nowMs, zhFlag, Boolean(w.expires));
                   const linkedTab = w.id === 'weekly' ? '7d' : (w.id === 'fiveHour' ? '5h' : null);
                   const isLinked = Boolean(linkedTab && cycleTab === linkedTab);
+                  const usedPct = quotaRatio(w, true), leftPct = quotaRatio(w, false);
+                  const pctText = (n) => n == null ? '—' : `${Number(n.toFixed(1))}%`;
                   const primaryText = mode === 'remaining'
-                    ? `${t('pop.remaining')} ${w.remainingPercent}%`
-                    : `${t('pop.used')} ${w.usedPercent}%`;
+                    ? `${t('pop.remaining')} ${pctText(leftPct)}`
+                    : `${t('pop.used')} ${pctText(usedPct)}`;
                   const secondaryText = mode === 'remaining'
-                    ? `${t('pop.used')} ${w.usedPercent}%`
-                    : `${t('pop.remainShort')} ${w.remainingPercent}%`;
+                    ? `${t('pop.used')} ${pctText(usedPct)}`
+                    : `${t('pop.remainShort')} ${pctText(leftPct)}`;
                   const unitCount=n=>['USD','CNY','RMB','EUR'].includes(w.unit)?formatCurrencyAmount(n,w.unit):formatCount(n);
                   const countDetail = w.used != null && w.total != null
                     ? (mode === 'remaining' && w.remaining != null
@@ -2459,7 +2463,7 @@ window.__ModuleLoader__.load({
                         h('div', { className: 'dqs-bar-track' },
                           h('div', {
                             className: `dqs-bar-fill dqs-bg-${tier}`,
-                            style: { width: `${Math.max(0, Math.min(100, mode === 'remaining' ? w.remainingPercent : w.usedPercent))}%` },
+                            style: { width: `${Math.max(0, Math.min(100, mode === 'remaining' ? (leftPct ?? 0) : (usedPct ?? 0)))}%` },
                           }),
                         ),
                         countDetail ? h('span', { className: 'dqs-pop-counts' }, countDetail) : null,
@@ -2741,8 +2745,9 @@ window.__ModuleLoader__.load({
      * 2. Quota Chip
      * ======================================================================= */
     function QuotaChip({ store, modelDirectories, sessionId, useProjection, t: tProp, placement }) {
-      const display=useWalletDisplay();
+      const fields=useWalletDisplay();
       const state = React.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+      const display=React.useMemo(()=>({...fields,ringMode:state.settings.quotaDisplayMode||'used'}),[fields,state.settings.quotaDisplayMode]);
       const t = React.useMemo(() => createFallbackT(tProp), [tProp]);
       const zhFlag = isZhLocale(t);
       const modelInfo = useActiveModel({
@@ -2853,7 +2858,6 @@ window.__ModuleLoader__.load({
 
       if (!shouldShow) return null;
 
-      const mode = settings.quotaDisplayMode || 'used';
       let bodyNode;
       let ariaSummary = '';
       const autoRedeemChipOn = isAutoRedeemActiveForAdapter(settings, snapshot?.adapterId || effectiveAdapterId);
@@ -2869,7 +2873,7 @@ window.__ModuleLoader__.load({
       if (linked) {
         if(placement==='dock'&&!display.visible)return null;
         ariaSummary = walletCaption(display,linked,modelInfo.model);
-        bodyNode=h('span',{className:'dqs-chip-muted','data-wallet-chip':''},walletVisual(display,linked,modelInfo.model));
+        bodyNode=h('span',{className:'dqs-chip-muted','data-wallet-chip':''},walletVisual(display,linked,modelInfo.model,snapshot.allowance,rawSnapshot));
       } else if (!snapshot && loading) {
         ariaSummary = t('chip.loading');
         bodyNode = h('span', { className: 'dqs-chip-muted' }, ariaSummary);
@@ -2880,22 +2884,16 @@ window.__ModuleLoader__.load({
         const tier = tierForBalance(snapshot.balance.amount);
         const shortName = snapshot.shortName || snapshot.adapterName || 'Quota';
         ariaSummary = `${shortName} ${formatCurrencyAmount(snapshot.balance.amount, snapshot.balance.currency)}`;
-        bodyNode = h('span', { className: `dqs-tier-${tier}` }, ariaSummary);
+        bodyNode = h('span', { className: `dqs-tier-${tier}` }, walletVisual(display,balanceWallet(snapshot)||{id:snapshot.adapterId||'Quota',name:shortName,amount:snapshot.balance.amount,currency:snapshot.balance.currency,stale:Boolean(snapshot.stale),updatedAt:Number.isFinite(snapshot.fetchedAt)?Math.floor(snapshot.fetchedAt/1000):0},modelInfo.model,snapshot.allowance,rawSnapshot));
       } else if (snapshot.status === 'ok' && snapshot.plan?.level === 'unlimited') {
-        ariaSummary = zhFlag ? '令牌不限额 · 非钱包余额' : 'Unlimited key · not wallet balance';
+        ariaSummary = zhFlag ? '不限额' : 'Unlimited';
         bodyNode = h('span', {className:'dqs-chip-muted'}, ariaSummary);
       } else if (snapshot && snapshot.status === 'ok' && Array.isArray(snapshot.windows) && snapshot.windows.length > 0) {
         const partsText = [];
         const winNodes = snapshot.windows.slice(0, 2).map((w, idx) => {
           const lbl = zhFlag ? w.shortLabel : (w.shortLabelEn || w.shortLabel);
-          const tier = tierForUsedPercent(w.usedPercent);
-          const u = Math.round(w.usedPercent);
-          const r = Math.round(w.remainingPercent);
-          const text = mode === 'remaining'
-            ? (zhFlag ? `${lbl}剩 ${r}%` : `${lbl} ${r}% left`)
-            : mode === 'both'
-              ? (zhFlag ? `${lbl} ${u}%·余${r}%` : `${lbl} ${u}%/${r}%`)
-              : `${lbl} ${u}%`;
+          const tier = tierForUsedPercent(quotaRatio(w,true)??0);
+          const text = [lbl,quotaNumbers(w,display,zhFlag)].filter(Boolean).join(' ');
           partsText.push(text);
           return h(Fragment, { key: w.id },
               idx > 0 && placement!=='dock' ? dividerIcon('dqs-chip-sep') : null,
@@ -2937,16 +2935,20 @@ window.__ModuleLoader__.load({
               ? t('chip.unconfigured')
               : t('chip.error');
         ariaSummary = `${shortName} · ${statusTag}`;
-        bodyNode = h('span', { className: 'dqs-chip-muted' }, ariaSummary);
+        bodyNode = h('span', { className: 'dqs-chip-muted' }, statusTag);
       } else {
         ariaSummary = t('chip.noData');
         bodyNode = h('span', { className: 'dqs-chip-muted' }, ariaSummary);
       }
 
-      if(view?.keyQuota && view.mode==='plan'){
+      if(snapshot?.status==='ok' && view?.keyQuota && view.mode==='plan'){
         ariaSummary = keyCaption(display, rawSnapshot, modelInfo.model, zhFlag);
         bodyNode = h('span', { className: 'dqs-chip-muted' }, keyVisual(display, rawSnapshot, modelInfo.model, zhFlag));
       }
+      if(!linked&&!view?.keyQuota&&snapshot?.status==='ok'&&(snapshot.plan?.level==='unlimited'||snapshot.windows?.length)&&snapshot.kind!=='balance'){
+        bodyNode=h(Fragment,null,quotaRing(snapshot,display),bodyNode);
+      }
+      const cacheNote=linked?.stale?t('wallet.stale'):chipUnsynced?t('chip.unsynced'):'';
 
       return h(Fragment, null,
         h('button', {
@@ -2957,13 +2959,12 @@ window.__ModuleLoader__.load({
           'aria-expanded': open ? 'true' : 'false',
           'aria-haspopup': 'dialog',
           'aria-label': `${snapshot?.kind==='balance'?(snapshot?.allowance?(zhFlag?'剩余额度':'Available credit'):t('pop.balanceTitle'))+' · ':view?.keyQuota&&view.mode==='plan'?'':t('chip.ariaPrefix')}${ariaSummary}${autoTip}`,
-          title: `${ariaSummary}${chipUnsynced ? ` (${t('chip.unsynced')})` : ''}${autoTip}`,
+          title: `${ariaSummary}${cacheNote ? ` (${cacheNote})` : ''}${autoTip}`,
           onPointerEnter: handleEnter,
           onPointerLeave: handleLeave,
           onClick: handleClick,
         },
           bodyNode,
-          chipUnsynced ? h('span', { className: 'dqs-chip-unsynced' }, t('chip.unsynced')) : null,
           autoRedeemChipOn
             ? h('span', { className: 'dqs-chip-auto-tag' }, t('pop.autoRedeemBadge'))
             : null,
@@ -4779,32 +4780,60 @@ window.__ModuleLoader__.load({
     }catch{}
     function walletName(w){return w.name?.trim()||w.id}
     function walletCaption(d,w,model){
-      const parts=[d.name&&walletName(w),walletAmount(w),d.model&&model,d.time&&w.updatedAt&&new Date(w.updatedAt*1000).toLocaleTimeString('zh-CN',{hour12:false}),w.stale&&'旧缓存'];
+      const parts=[d.name&&walletName(w),walletAmount(w),d.model&&model,d.time&&w.updatedAt&&new Date(w.updatedAt*1000).toLocaleTimeString('zh-CN',{hour12:false})];
       return parts.filter(Boolean).join(' · ')||'余额';
     }
-    function walletVisual(d,w,model){
+    function quotaWindow(s,key=false){
+      if(s?.plan?.level==='unlimited'||!Array.isArray(s?.windows))return null;
+      return key?s.windows.find(a=>a&&['Token quota','Key limit','令牌额度','密钥额度'].some(v=>a.label===v||a.labelEn===v)):s.windows[0];
+    }
+    function quotaRatio(w,used){
+      const a=used?w?.usedPercent:w?.remainingPercent,b=used?w?.remainingPercent:w?.usedPercent;
+      const value=Number.isFinite(a)?a:Number.isFinite(b)?100-b:null;
+      return value==null?null:Math.min(100,Math.max(0,value));
+    }
+    function quotaNumbers(w,d,zh,describe=false){
+      const fmt=n=>Number(n.toFixed(1))+'%';
+      const u=quotaRatio(w,true),r=quotaRatio(w,false);
+      if(r==null)return '';
+      const used=(zh?'已用':'Used ')+fmt(u),left=(zh?'剩余':'Left ')+fmt(r);
+      if(d.ringMode==='both')return used+'/'+left;
+      return d.ringMode==='used'?(describe?used:fmt(u)):(describe?left:fmt(r));
+    }
+    // Continuous ring: 14px, r=5.5, stroke 2, dash along the circumference. Unlimited = full ring
+    // marked data-quota-ring="unlimited". Value 100 is a full ring without dasharray; 0 draws no fill.
+    function quotaRing(s,d,key=false){
+      const unlimited=s?.plan?.level==='unlimited';
+      const value=unlimited?100:quotaRatio(quotaWindow(s,key),d.ringMode!=='remaining');
+      if(value==null)return null;
+      const circle={cx:7,cy:7,r:5.5},length=2*Math.PI*circle.r;
+      return h('svg',{className:'dqs-icon','data-quota-ring':unlimited?'unlimited':value,width:14,height:14,viewBox:'0 0 14 14',fill:'none',strokeWidth:2,'aria-hidden':true,focusable:'false'},
+        h('circle',{...circle,stroke:'var(--dsw-alias-border-l3)'}),
+        value>0?h('circle',{...circle,stroke:'var(--dsw-alias-label-tertiary)',transform:'rotate(-90 7 7)',strokeDasharray:value===100?undefined:`${length*value/100} ${length}`,strokeLinecap:'round'}):null);
+    }
+    function walletVisual(d,w,model,allowance=false,raw=null){
       const text=walletCaption(d,w,model);
+      if(allowance)return h('span',{className:'dqs-ring-reading'},quotaRing(raw||{windows:[w]},d),h('span',null,text));
       return h(Fragment,null,quotaIcon('Wallet',14),' ',text);
     }
-    // "Key remaining" capsule: amount and remaining % are independent display fields
-    // (胶囊显示: 金额 / 剩余百分比). Popover used/remaining/both never changes this capsule.
+    // "Key quota" capsule: amount and % are independent display fields (胶囊显示: 金额 / 百分比)
+    // and follow the used/remaining/both mode in the popover and settings.
     function keyCaption(d,raw,model,zh,compact=false){
-      const token=raw?.windows?.find(a=>a&&Number.isFinite(a.remainingPercent)&&(a.labelEn==='Token quota'||a.label==='令牌额度'||a.labelEn==='Key limit'||a.label==='密钥额度'));
-      if(raw?.plan?.level==='unlimited'){
-        const formatted=compact?(zh?'不限额':'Unlimited'):(zh?'密钥不限额':'Unlimited key');
-        const name=raw?.shortName||raw?.adapterName||'Key';
-        return [d.name&&name,formatted,d.model&&model].filter(Boolean).join(' · ');
-      }
-      const money=Number.isFinite(token?.remaining)?formatCurrencyAmount(token.remaining, token.unit||'USD'):'';
-      const ratio=Number.isFinite(token?.remainingPercent)?`${Number(token.remainingPercent.toFixed(1))}%`:'';
-      const parts=[(d.amount||!ratio)&&money,(d.percent||!money)&&ratio].filter(Boolean);
-      const body=parts.join(' · ')||'—';
+      const token=quotaWindow(raw,true);
       const name=raw?.shortName||raw?.adapterName||'Key';
-      const formatted=compact?body:(zh?'密钥剩余 · ':'Key remaining · ')+body;
+      let formatted=compact?(zh?'不限额':'Unlimited'):(zh?'密钥不限额':'Unlimited key');
+      if(raw?.plan?.level!=='unlimited'){
+        const amount=value=>!Number.isFinite(value)?'':/^[A-Z]{3}$/.test(token?.unit)?formatCurrencyAmount(value,token.unit):`${value} ${token?.unit||''}`.trim();
+        const showUsed=d.ringMode!=='remaining';
+        const money=amount(showUsed?token?.used:token?.remaining),ratio=quotaNumbers(token,d,zh,!compact);
+        const parts=[(d.amount||!ratio)&&money,(d.percent||!money)&&ratio];
+        formatted=(compact?'':zh?'密钥额度 · ':'Key quota · ')+(!compact&&showUsed&&money&&d.amount&&!d.percent?(zh?'已用':'Used '):'')+(parts.filter(Boolean).join(' · ')||'—');
+      }
       return [d.name&&name,formatted,d.model&&model,(d.time&&raw?.fetchedAt&&new Date(raw.fetchedAt).toLocaleTimeString('zh-CN',{hour12:false}))].filter(Boolean).join(' · ');
     }
     function keyVisual(d,raw,model,zh){
-      return h(Fragment,null,quotaIcon('Wallet',14),' ',keyCaption(d,raw,model,zh,true));
+      const text=raw?.plan?.level==='unlimited'?(zh?'不限额':'Unlimited'):keyCaption(d,raw,model,zh,true);
+      return h('span',{className:'dqs-ring-reading'},quotaRing(raw,d,true),h('span',null,text));
     }
     // Optional upstream source selection: "默认 · 当前接口" or an enabled custom JSON source
     // (kind=balance|plan) / the built-in newapi account. The choice is bound per provider+model
@@ -4859,8 +4888,8 @@ window.__ModuleLoader__.load({
       return h('div',{'data-wallet-controls':'',style:{fontSize:12,display:'grid',gap:8,margin:'6px 0 12px',paddingBottom:10,borderBottom:'1px solid var(--dsw-alias-border-l2)'}},
         h('div',{className:'dqs-wallet-line',style:{justifyContent:'space-between'}},h(WalletToggle),h('button',{type:'button',className:'dqs-mini-btn','data-chip-reset':'',onClick:()=>updateDisplay(defaultDisplay)},'恢复字段')),
         h('div',{className:'dqs-wallet-line',role:'group','aria-label':'胶囊显示'},h('span',null,'胶囊显示'),
-          ...[['amount','金额','percent'],['percent','剩余百分比','amount']].map(([key,label,other])=>h('label',{key,className:'dqs-gear-item'},h('input',{type:'checkbox','data-chip-field':key,checked:d[key],disabled:d[key]&&!d[other],onChange:e=>updateDisplay({[key]:e.target.checked})}),label))),
-        h('div',{className:'dqs-hint'},'至少保留一项。仅有余额或比例时显示可用值，不受弹窗显示方式影响。'),
+          ...[['amount','金额','percent'],['percent','百分比','amount']].map(([key,label,other])=>h('label',{key,className:'dqs-gear-item'},h('input',{type:'checkbox','data-chip-field':key,checked:d[key],disabled:d[key]&&!d[other],onChange:e=>updateDisplay({[key]:e.target.checked})}),label))),
+        h('div',{className:'dqs-hint'},'额度圆环跟随详情中的「已用 / 余量 / 双显」。双显时亮段和金额对应已用，百分比同时显示已用和剩余。钱包只显示余额。'),
         h(DockViewSwitch,{source,provider:meta.provider,zh:isZhFallback(),fields:true}),
         h('div',{className:'dqs-wallet-line'},...fields.map(([k,v])=>check(k,v))),
         h('span',null,`底栏上游来源 · ${meta.provider||'未选供应商'} / ${meta.model||'未选模型'}`),
@@ -4877,7 +4906,7 @@ window.__ModuleLoader__.load({
     function DockPreview({store}) {
       const ref=React.useRef(null);
       const state=React.useSyncExternalStore(store.subscribe,store.getSnapshot,store.getSnapshot);
-      const display=useWalletDisplay();
+      const display={...useWalletDisplay(),ringMode:state.settings.quotaDisplayMode||'used'};
       const live=!!document.querySelector('[data-dsh-quota-statusbar]');
       const settings=state.settings, last=store.lastDock;
       const t=createFallbackT(),zhFlag=isZhLocale(t);
@@ -4912,7 +4941,7 @@ window.__ModuleLoader__.load({
       return h('div',{'data-dock-preview':'',style:{padding:'9px 12px',borderRadius:10,background:'var(--dsw-alias-interactive-bg-hover)',minWidth:0}},
         h('div',{className:'dqs-hint',style:{marginBottom:5}},'状态栏预览 · '+(live?'当前会话':last?'最近会话快照':'布局（暂无会话数据）')),
         h('div',{key:live?'live':'snapshot',ref,className:'dqs-dock-wrap',style:{pointerEvents:'none',justifyContent:'flex-start',width:'100%'}},live?null:h(Fragment,null,
-          chip&&display.visible?h('span',{className:'dqs-chip dqs-chip-dock'},wallet?walletVisual(display,wallet,modelInfo.model):choice?.keyQuota?keyVisual(display,raw,modelInfo.model,zhFlag):quotaCaption('Wallet',formatCompactQuota(snapshot,settings.quotaDisplayMode,zhFlag)||'余额')):null,
+          chip&&display.visible?h('span',{className:'dqs-chip dqs-chip-dock'},wallet?walletVisual(display,wallet,modelInfo.model,snapshot.allowance,raw):snapshot?.plan?.level==='unlimited'||choice?.keyQuota?keyVisual(display,snapshot?.plan?.level==='unlimited'?snapshot:raw,modelInfo.model,zhFlag):h(Fragment,null,quotaRing(snapshot,display),' ',snapshot?.windows?.slice(0,2).map(w=>[zhFlag?w.shortLabel:w.shortLabelEn||w.shortLabel,quotaNumbers(w,display,zhFlag)].filter(Boolean).join(' ')).join(' | ')||formatCompactQuota(snapshot,display.ringMode,zhFlag)||'—')):null,
           showStats?(preview.length?preview:fallback):null,showStats&&display.gear!==false?quotaIcon('Settings'):null,!showStats&&!chip?'状态栏已关闭':null)));
     }
 
@@ -6353,6 +6382,10 @@ window.__ModuleLoader__.load({
 .dqs-chip.dqs-chip-dock{height:auto;min-height:22px;padding:1px 6px;font:inherit;color:var(--dsw-alias-label-tertiary);max-width:min(380px,100%)}
 .dqs-chip-dock .dqs-chip-muted{font-weight:400;color:inherit}
 .dqs-chip-dock [data-wallet-chip] .dqs-icon{margin-right:3px}
+.dqs-chip:has([data-quota-ring]){gap:6px;font-family:inherit;font-size:calc(var(--dsh-content-font-size-secondary,13px) - 1px);font-weight:400;font-variant-numeric:tabular-nums;line-height:calc(20px + var(--dsh-content-font-delta-secondary,0px))}
+.dqs-chip .dqs-chip-muted:has(>.dqs-ring-reading),.dqs-ring-reading{display:inline-flex;align-items:center;min-width:0;max-width:100%;font:inherit;font-variant-numeric:tabular-nums;gap:6px}
+.dqs-ring-reading>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dqs-chip svg[data-quota-ring]{display:block;flex:none;width:14px;height:14px;margin:0!important;vertical-align:middle}
 .dqs-chip:hover,.dqs-chip[aria-expanded="true"]{
   background:var(--dsw-alias-interactive-bg-hover);
 }
